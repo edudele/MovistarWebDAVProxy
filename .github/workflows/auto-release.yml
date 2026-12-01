@@ -12,8 +12,9 @@ permissions:
 
 jobs:
   bump-and-release:
-    # Solo se ejecuta después de aprobar y fusionar la PR en main (salvo etiqueta skip-release)
-    if: github.event.pull_request.merged == true && !contains(github.event.pull_request.labels.*.name, 'skip-release')
+    # Solo se ejecuta después de aprobar y fusionar la PR en main (salvo etiqueta skip-release),
+    # y solo en el repositorio oficial: en un fork no debe crear versiones ni Releases.
+    if: github.repository == 'uniextra/MovistarWebDAVProxy' && github.event.pull_request.merged == true && !contains(github.event.pull_request.labels.*.name, 'skip-release')
     runs-on: ubuntu-24.04
     outputs:
       new_ver: ${{ steps.bump.outputs.new_ver }}
