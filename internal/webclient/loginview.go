@@ -209,6 +209,7 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 </style></head><body><main>
 <h1>Inicio de sesión en {{PORTAL}}</h1>
 <p>Haz clic en la imagen para enfocar un campo, escribe abajo y pulsa Enviar. Estado: <span id="st">esperando…</span></p>
+<p>Para que la sesión se renueve sola hay que entrar con la casilla «recordarme» / «No cerrar sesión» marcada; el servidor la marca automáticamente cuando aparece (compruébalo en la imagen).</p>
 <img id="screen" alt="Pantalla del navegador del servidor">
 <div class="bar">
 <input id="txt" placeholder="Texto para el campo enfocado (teléfono, código SMS…)" autocomplete="off">

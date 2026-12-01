@@ -82,6 +82,8 @@ func (s *Session) watchRelogin(tab context.Context) {
 		time.Sleep(3 * time.Second)
 		_, remember, err := sessionCookies(tab)
 		if err != nil || !remember {
+			// Solo se adopta una sesión con PLC: se marca «recordarme» si aparece.
+			tickRememberMe(tab)
 			continue
 		}
 		if err := s.adoptRelogin(tab); err != nil {

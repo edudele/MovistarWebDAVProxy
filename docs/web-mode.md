@@ -77,7 +77,12 @@ sin tocar la sesión en uso: las transferencias siguen mientras tanto. Al termin
 recarga y comprueba con una llamada a SAPI que la sesión nueva funciona antes de
 darla por buena. Sirve para renovar la `PLC` o cambiar de cuenta sin cortar nada.
 
-> Si entras con el móvil y el SMS no hay `PLC`: la sesión durará 24 h y habrá que
+La casilla «recordarme» / «No cerrar sesión» no viene marcada de serie. Mientras no
+hay sesión (en `/web-login/` y en `/web-relogin/`), el proxy la marca cuando aparece
+en el formulario, también en el acceso con código por SMS, y lo indica en el log.
+Solo la marca una vez por formulario: si la desmarcas a mano, la respeta.
+
+> Si entras sin la casilla marcada no hay `PLC`: la sesión durará 24 h y habrá que
 > volver a entrar.
 
 ## Papelera

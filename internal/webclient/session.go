@@ -143,6 +143,11 @@ func (s *Session) watchLogin() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		s.CheckLogin(ctx)
 		cancel()
+		if !s.LoggedIn() {
+			if tab, err := s.tab(); err == nil {
+				tickRememberMe(tab)
+			}
+		}
 	}
 }
 

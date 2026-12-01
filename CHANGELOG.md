@@ -5,6 +5,7 @@ Todos los cambios notables en **Movistar / O2 Cloud WebDAV Proxy** se documentan
 ## [Sin publicar]
 
 ### 🌐 Sesión web (`internal/webclient`)
+- **«recordarme» / «No cerrar sesión» marcada sola:** en `/web-login/` y `/web-relogin/`, mientras no hay sesión, el proxy marca la casilla del formulario cuando aparece (una vez; si se desmarca a mano, se respeta), para que quede la `PLC` y la sesión se renueve sola. El inicio de sesión aparte solo adopta sesiones con `PLC`.
 - **O2 Cloud en modo web (experimental, `WEB_PROVIDER=o2`):** la web, las subidas y los textos usan `cloud.o2online.es`. Sin `WEB_PROVIDER` se sigue el proveedor de la cuenta (Movistar por defecto), sin cambios para Movistar. La renovación borra `JSESSIONID` con el dominio real de la cookie y `validationKey` se lee sin distinguir mayúsculas.
 - **`/web-relogin/`:** nuevo inicio de sesión en un contexto aislado del navegador, sin cerrar el actual ni cortar las transferencias. La sesión nueva se comprueba con SAPI antes de adoptarla.
 - **La `PLC` («No cerrar sesión») nunca se borra tras renovaciones fallidas:** se reintenta cada 10 minutos.
