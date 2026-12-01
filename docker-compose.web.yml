@@ -4,6 +4,9 @@
 #
 #   docker compose -f docker-compose.web.yml up -d --build
 #
+# Generador interactivo preconfigurado en Modo Web:
+#   https://uniextra.github.io/MovistarWebDAVProxy/#modo-web
+#
 # Después, abre el panel (puerto 5000) y pulsa "Abrir inicio de sesión".
 services:
   movistar-webdav-proxy-web:
@@ -15,19 +18,23 @@ services:
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=256m      # en RAM: con tope (sin él, Docker deja la mitad de la memoria)
     shm_size: 256m          # Chromium usa /dev/shm
     security_opt:
       - no-new-privileges:true
     environment:
       - TZ=${TZ:-Europe/Madrid}
-      - WEB_PROVIDER=${WEB_PROVIDER:-movistar}   # movistar | o2
+      - WEB_PROVIDER=${WEB_PROVIDER:-}   # movistar | o2 (O2, experimental; vacío = el de la cuenta, Movistar por defecto)
       - WEBDAV_USER=${WEBDAV_USER:-}
       - WEBDAV_PASSWORD=${WEBDAV_PASSWORD:-}
       - WEBUI_USER=${WEBUI_USER:-}
       - WEBUI_PASSWORD=${WEBUI_PASSWORD:-}
       - WEBDAV_HOST_PORT=${WEBDAV_PORT:-5050}
+      # Notificaciones de Telegram (activas desde el arranque; opcional):
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
       # Opcional (valores por defecto entre paréntesis):
+      # - TOKENS_ENCRYPTION_KEY=${TOKENS_ENCRYPTION_KEY:-}  # Cifra secretos en /app/tokens con AES-256-GCM
       # - WEBDAV_MAX_DOWNLOADS=4          # Descargas simultáneas (4 en modo web)
       # - WEBDAV_MAX_UPLOADS=2            # Subidas simultáneas (2, como la web)
       # - WEB_SESSION_RENEW_BEFORE=1h     # Renueva la sesión de 24 h este margen antes (requiere "No cerrar sesión")

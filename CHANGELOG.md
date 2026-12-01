@@ -1,43 +1,111 @@
 # Changelog
 
-Todos los cambios notables en **Movistar / O2 Cloud WebDAV Proxy** se documentan en este archivo.
+Todos los cambios notables en **Movistar / O2 Cloud WebDAV Proxy** se documentan en este archivo. Para consultar las notas compiladas de cada versión publicada, revisa también las [GitHub Releases](https://github.com/uniextra/MovistarWebDAVProxy/releases).
 
-## [Fork edudele] - 2026-11-15 (sobre upstream v2.5.2)
+## [Sin publicar]
 
-### 🖥️ Panel sin dependencias externas
-- El CSS de Tailwind va compilado y embebido en el binario (`internal/webui/assets/tailwind.min.css`, inyectado inline); se elimina la carga desde `cdn.tailwindcss.com` y Google Fonts. Si el navegador no alcanzaba esos dominios, el panel se veía sin estilos y era inutilizable en el móvil. CSP del panel sin orígenes externos.
+### 🌐 Sesión web (`internal/webclient`)
+- **«recordarme» / «No cerrar sesión» marcada sola:** en `/web-login/` y `/web-relogin/`, mientras no hay sesión, el proxy marca la casilla del formulario cuando aparece (una vez; si se desmarca a mano, se respeta), para que quede la `PLC` y la sesión se renueve sola. El inicio de sesión aparte solo adopta sesiones con `PLC`.
+- **O2 Cloud en modo web (experimental, `WEB_PROVIDER=o2`):** la web, las subidas y los textos usan `cloud.o2online.es`. Sin `WEB_PROVIDER` se sigue el proveedor de la cuenta (Movistar por defecto), sin cambios para Movistar. La renovación borra `JSESSIONID` con el dominio real de la cookie y `validationKey` se lee sin distinguir mayúsculas.
+- **`/web-relogin/`:** nuevo inicio de sesión en un contexto aislado del navegador, sin cerrar el actual ni cortar las transferencias. La sesión nueva se comprueba con SAPI antes de adoptarla.
+- **La `PLC` («No cerrar sesión») nunca se borra tras renovaciones fallidas:** se reintenta cada 10 minutos.
+- **Chromium:**
+  - un solo relanzamiento a la vez (antes podían quedar procesos huérfanos);
+  - plazo en las llamadas desde la pestaña;
+  - modo ahorrador;
+  - User-Agent normal en vez de `HeadlessChrome`.
 
-### 🌐 Modo web con O2 Cloud (experimental)
-- `WEB_PROVIDER=o2` hace que el modo web use `cloud.o2online.es`. `PortalURL` deja de ser constante; la renovación borra `JSESSIONID` con el dominio real de la cookie y `validationKey` se reconoce sin distinguir mayúsculas.
-- Imagen del modo web publicada en `ghcr.io/edudele/movistar-webdav-proxy-web` (`docker-compose.web.ghcr.yml`).
-- Motivo: el inicio de sesión del cliente de escritorio (OAuth) recibe un 401 vacío de CloudFront con tokens recién emitidos, mientras la web oficial funciona.
-- **El Chromium del modo web ya no se anuncia como `HeadlessChrome`.** Con ese `User-Agent` la web de O2 Cloud no redirigía al login y se quedaba en el spinner de carga (reproducido: con el `User-Agent` natural permanecía en `/`, con uno de Chromium normal pasaba a `/login`). Se sustituye `HeadlessChrome` por `Chrome` vía CDP (`Emulation.setUserAgentOverride`, con metadatos de pistas de cliente coherentes, sin la marca de headless) antes de abrir la web; el resto del `User-Agent` no se toca.
-- **Aviso previo de caducidad por Telegram (modo web).** La sesión web caduca a las 24 h del inicio de sesión aunque haya actividad y solo se renueva sola si hay cookie persistente (`PLC`, «No cerrar sesión»); con un inicio de sesión por SMS no la hay. Sin renovación automática se avisa `WEB_SESSION_WARN_BEFORE` (2 h por defecto) antes; con renovación, solo si a falta de 30 min no se ha conseguido. Un aviso por caducidad. El log indica al activarse la sesión cuándo caduca y si la renovación automática está activa.
-- **El proxy marca solo la casilla «recordarme» del acceso a O2/Movistar Cloud.** La web solo crea la cookie persistente (`PLC`) —y por tanto la sesión puede renovarse sola— si en el formulario de acceso (también en el acceso por SMS) está marcada la casilla «recordarme» (`rememberme=true`), y no viene marcada de serie: un acceso por teléfono sin ella caduca a las 24 h. Mientras no hay sesión, el proxy marca la casilla (`.rememberContainer`) cuando aparece, y lo deja en el log.
-- **Botón «Cerrar sesión y volver a entrar»** en `/web-login/`: descarta la sesión del navegador y vuelve a la pantalla de acceso (`POST /web-login/reset`), para rehacer un inicio de sesión que se creó sin cookie persistente.
+### 🚀 Subidas y red (comunes a los dos modos)
+- **Borrar carpetas con más de 1.000 elementos:** si la nube responde `FOL-1036` (límite `folders.softdelete-updates-limit`), el proxy borra primero las subcarpetas y los archivos por partes y después la carpeta. Si se corta a mitad, repetir el borrado continúa donde se quedó.
+- **Cola común de subidas para todas las vías:**
+  - prioridad para las normales sobre las masivas (`X-Upload-Priority: bulk`);
+  - RAM ajustada a la memoria libre (`WEBDAV_QUEUE_RAM_MB`) y disco opcional (`WEBDAV_QUEUE_DISK_MB`);
+  - contrapresión hacia el cliente cuando está llena.
+  - Con copia local, el flujo solo arranca si el turno está libre al momento, así que se mantiene el arreglo del interbloqueo restic → rclone.
+- **`WEBDAV_UPLOAD_SPOOL`** (`true` por defecto en todos los modos): con `false`, subida en flujo directo sin nada en disco, y un fallo responde `503` para que el cliente la repita.
+- **Límite de subida en caliente** (`WEBDAV_UPLOAD_BWLIMIT` o el panel).
+- **Caché SQLite** del contenido de los archivos diminutos, para listados en frío rápidos, y caché de archivos pequeños con tope (`WEBDAV_SMALLFILE_CACHE_MB`).
+- **`TCP_USER_TIMEOUT` de 60 s** en todas las conexiones salientes (Linux).
+- **ChaCha20-Poly1305 delante de AES-GCM** en procesadores sin AES por hardware, como Chrome (`TLS_PREFER_CHACHA`). En el perfil `desktop` solo se aplica con `TLS_PREFER_CHACHA=true`, para no tocar la huella del cliente oficial.
 
-### 🔍 Diagnóstico de los 401 de SAPI
-- Al renovar la sesión, el log registra estado, `Server`, `WWW-Authenticate`, cookies, si hubo rotación de tokens y un resumen del cuerpo sin tokens (login con el token actual, login tras refresco y sonda de la API).
-- El redactor de tokens ahora también limpia cuerpos JSON (`"access_token":"…"`).
+### 📤 Subida web multipart (`internal/sapi`)
+- **Envío `chunked`:** con `Content-Length`, Movistar se queda callado ante un archivo que pasa del límite de la cuenta; sin él, responde `MED-1048` al instante.
+- **Subidas paradas:** se cortan si Movistar deja de leer 60 s.
+- **Nombres de más de 255 caracteres:** se rechazan con `400`.
 
-### 🔐 Recuperación de sesión (aportes previos del fork, anteriores a la integración)
+### 🔔 Telegram (`internal/notifier`, `cmd/server/alerts.go`)
+- **Transporte propio solo HTTP/1.1 y reintento de los envíos con fallo de red:** con HTTP/2 todos los envíos compartían una conexión y, si moría sin notarse (corte de red), los avisos y su reintento caducaban en ella.
+- **Mensajes en HTML con escapado** y configuración desde el panel también en modo web.
+- **Alertas nuevas:**
+  - sesión web perdida y recuperada;
+  - rechazo por tamaño (`MED-1048`) con el límite detectado;
+  - límite de carpetas (`FOL-1035`);
+  - ráfagas de errores de escritura;
+  - fin o corte de la copia de un cliente.
 
-#### 🔐 La vinculación con Movistar / O2 ya no se pierde por un único 401
-- **Síntoma (O2):** `OAuth token refresh failed (HTTP 401)` al primer intento → `Pausando reintentos automáticos hasta revinculación`, aunque un segundo después SAPI seguía entregando credenciales rotadas. La sesión quedaba bloqueada hasta repetir el SMS.
-- **Clasificación de errores según RFC 6749 §5.2:** el canje de `refresh_token` lee el campo `error` de la respuesta. Solo `invalid_grant` se considera revocación; un 401 genérico (`invalid_client`, gateway) ya no es terminal y no se reintenta en bucle.
-- **Comprobación real antes de rendirse:** si apiseg rechaza el `refresh_token`, o si `/sapi/login/oauth` devuelve 401 tras un canje correcto, se verifica la sesión con una petición SAPI real (cuota). Si funciona, se conserva la vinculación. La vinculación inicial ya no usa `/sapi/login/oauth`, así que no se descartan tokens recién emitidos por culpa de ese endpoint.
-- **Recuperación automática:** una sesión marcada como expirada ya no queda bloqueada para siempre. KeepAlive reintenta recuperarla (recargando también los tokens de disco) a los 5 min, 15 min, 30 min, 1 h, 2 h, 4 h y después cada 6 h. Cualquier respuesta 2xx de SAPI la reactiva. Desactivable con `SESSION_AUTO_RECOVERY=false`.
+### 📊 Panel e informe de copias
+- **Actividad en curso en tiempo real** (Server-Sent Events): subidas, lecturas y cola.
+- **Informe de copias desde el cliente (`POST /.nube-estado`):**
+  - un cliente rclone manda su `core/stats` y el panel muestra el progreso total;
+  - al terminar o cortarse, Telegram recibe un bloque por carpeta enviada con los fallos desglosados;
+  - documentado con un ejemplo en [docs/configuration.md](docs/configuration.md#-9-conexiones-e-informe-de-copias).
 
-#### 🔁 Rotación de tokens (RFC 6749 §6) sin pérdidas
-- Los tokens rotados que llegan en la cabecera `Authorization` de una respuesta **de error** de `/sapi/login/oauth` se guardan y se usan en el canje, en lugar de descartarse.
-- El canje relee el `refresh_token` más reciente en cada intento.
-- Los reintentos por 429/503/408 presentan las credenciales vigentes y no las de la petición original.
-- Los errores al guardar credenciales ya no se ignoran: se registran y se reintenta. El fichero se escribe con `fsync` antes del `rename`.
-- Un token o Chat ID de Telegram con formato inválido ya no impide guardar los tokens OAuth (solo se descarta ese campo).
+## [v2.6.8] - 2026-11-16
 
-#### 🔔 Alertas y diagnóstico
-- **Telegram activo desde el arranque:** antes las credenciales solo se cargaban al abrir el panel, así que tras reiniciar el contenedor nunca llegaba la alerta de sesión caducada. Se envía una única alerta por incidente y un aviso nuevo de **sesión recuperada**.
-- **Log persistente con rotación** en `/app/tokens/logs/proxy.log` (`LOG_FILE`, `LOG_FILE_MAX_MB`, `LOG_FILE_BACKUPS`), con fecha completa, para conservar el historial aunque se recree el contenedor.
+### 🛠️ Resiliencia en Subidas Largas de Hyper Backup (`HTTP 401` tras 1h)
+- **Reintento automático ante `HTTP 401` en `UploadFileToFolder` (`internal/sapi/client.go`):**
+  - Cuando una subida en streaming recibe `401`, rebobina el `io.ReadSeeker` y reintenta con la sesión renovada (escalando al Paso 2 `refreshSessionWithMode(true)` si el Paso 1 no fue suficiente), evitando abortar copias largas de Synology Hyper Backup.
+  - En `doRequestLocked`, evita lanzar una renovación redundante cuando `processSAPIResponse` ya rotó credenciales por cabecera.
+- **Ventana deslizante de `LastRefreshDate` y Paso 1 en `RefreshSession` (`internal/sapi/client.go`, `internal/auth/oauth.go`):**
+  - `processSAPIResponse` actualiza `LastRefreshDate` durante peticiones `2xx` activas cada > 25 min para no exceder la ventana de 3600 s (`expiresin`) en SAPI, e impide que cookies del host `upload.*` sobrescriban una `JSESSIONID` activa de SAPI.
+  - `RefreshSession` usa un `LastRefreshDate` fresco en el Paso 1 cuando el anterior supera 45 min, acepta la sesión renovada, rellena `LastRefreshDate` desde `ResponseTime` y registra en los logs por qué el Paso 1 escala al Paso 2.
+- **`RefreshOAuthToken` conforme a RFC 6749 §2.3.1 (`internal/auth/oauth.go`):**
+  - Envía primero `Authorization: Basic` sin duplicar credenciales en el cuerpo (con fallback automático incluyéndolas si falla) e incluye el resumen sanitizado del error real devuelto por `apiseg.telefonica.es`.
+- **Logs limpios ante respuestas HTML (`internal/sapi/client.go`, `internal/sapi/changes.go`):**
+  - Nuevo helper `summarizeHTTPErrorBody` en `UploadFileToFolder`, `GetMediaByIDs` y `GetFoldersByIDs` para resumir páginas HTML SPA de 95 KB (p. ej. `HTML error page (title="Movistar Cloud", ... bytes)`) en lugar de volcar el HTML completo al log.
+
+## [v2.6.7] - 2026-11-16
+
+### 🎨 Modo oscuro en pantalla de login (PR `#51`)
+- Añadido script de gestión automática/manual de tema oscuro en `internal/webui/templates/login.html`.
+
+## [v2.5.6] - 2026-11-16
+
+### 🔔 Notificaciones Globales de Telegram y Diagnóstico de User-Agent (PR `#53`)
+- **Notificador global de Telegram (`internal/notifier/telegram.go`, `cmd/server/main.go`, `internal/webui/server.go`):**
+  - Instancia global `notifier.Default` inicializada automáticamente desde `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` al arrancar, sin esperar a abrir el panel web.
+  - Prioridad para las credenciales guardadas en `/app/tokens` al cargar la cuenta, con fallback automático a las variables de entorno de Docker si se limpia o desvincula la cuenta.
+  - Nuevas funciones `Send` y `Alert` / `SendAlert` con control antispam de 1 hora independiente por clave (`lastAlerts`) y notificaciones automáticas de arranque (`WebDAV Proxy iniciado`), cuenta sin vincular / sesión web no iniciada y fallos críticos (SAPI / Chromium).
+- **Logs de `User-Agent` al inicio (`internal/auth/oauth.go`, `cmd/server/main.go`):**
+  - Añadidas `GetSAPIUserAgentInfo` y `GetDesktopUserAgentInfo` para registrar en el arranque (en modo estándar) si `SAPI_USER_AGENT` y `DESKTOP_USER_AGENT` usan su valor por defecto o uno personalizado, facilitando el diagnóstico ante errores `401`/`403`.
+- **Documentación y Compose (`README.md`, `docs/configuration.md`, `docs/backup-clients.md`, `docs/network-drive.md`, `docker-compose.yml`, `docker-compose.web.yml`):**
+  - Reestructurado el `README.md` para facilitar la primera integración, actualizados los archivos YAML con `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` y `TOKENS_ENCRYPTION_KEY`, y separados los detalles técnicos avanzados en `docs/configuration.md` y `docs/backup-clients.md`.
+
+## [v2.5.5] - 2026-11-16
+
+### 🛡️ Bypass de CloudFront WAF (401 de 0 bytes) y Sesión SAPI (PR `#52`, `#49`)
+- **Sanitización de `X-deviceid` (`auth.SanitizeDeviceID`):** normaliza identificadores `fol-...` (eliminando `+`, `/`, `=`) al formato `web-...` en `GenerateDeviceID`, `sapiLoginOAuthRequest`, `handleCompleteLogin` y `doRequestLocked`, evitando los descartes `HTTP 401` vacíos de CloudFront WAF.
+- **Huella de navegador alineada (`SAPIUserAgent`):** restaurado a `Chrome/133.0.0.0` (coincidente con la huella uTLS `Chrome-133`) junto con `Referer`, `X-Requested-With: XMLHttpRequest` y `Accept-Language`.
+- **Inicialización y renovación de sesión SAPI sin quemar tokens:**
+  - `sapiLoginOAuthRequest` conserva las cookies del `client.Jar` cuando `/sapi/login/oauth` responde `200 OK` HTML sin `Set-Cookie`, evitando llamadas repetidas que consumían el login.
+  - `processSAPIResponse` ignora `Set-Cookie` en respuestas `>= 400` y `NewClient` prescinde del `CookieJar` automático para no capturar `JSESSIONID` anónimas de páginas de error `401` ni enviar cookies duplicadas.
+  - Unificado el flujo de `SAPILoginOAuth` para Movistar y O2, con cooldown `< 30s` aplicado solo a la rotación de `RefreshOAuthToken` cuando ya existe sesión activa y escalado automático si el reintento sigue devolviendo `401`.
+- **Tests CI (`waf_headers_ci_test.go`, `oauth_provider_test.go`, `server_test.go`):** añadidas pruebas de regresión para cabecera WAF, respuesta HTML de `/sapi/login/oauth`, filtrado de cookies en `401` y conservación de `JSESSIONID`.
+
+## [v2.5.4] - 2026-11-15
+
+### 🔐 Corrección del flujo de cierre de sesión y Basic Auth en WebUI (PR `#47`)
+- **Navegación HTML vs. API (`internal/webui/server.go`):** las peticiones de navegación del navegador (`Accept: text/html`) requieren sesión activa por cookie y redirigen a `/login` si no la tienen, evitando bucles con cabeceras residuales de Basic Auth (reservada para clientes no interactivos/API).
+- **`/login` y `/logout`:** `/login` comprueba la cookie de sesión en `GET`/`HEAD` y `/logout` limpia siempre la cookie de sesión.
+- **Botón de cierre de sesión (`internal/webui/templates/index.html`):** navega directamente a `/logout` (deshabilitando el botón para evitar clics repetidos) y añade `type="button"` / `pointer-events-none`.
+- **Tests (`internal/webui/server_test.go`):** añadidas pruebas para el flujo de logout, navegación directa y prevención de bucle con Basic Auth residual.
+
+## [v2.5.3] - 2026-11-15
+
+### 🔒 Seguridad WebUI, `DESKTOP_USER_AGENT` y modo oscuro en login (PR `#43`)
+- **Cabeceras de seguridad y protección CSRF (`internal/webui/server.go`):** añadidas `base-uri 'self'` y `form-action 'self'` al `Content-Security-Policy`, cabeceras `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin` y `Permissions-Policy`, además de bloqueo de peticiones `Sec-Fetch-Site: cross-site` en métodos que modifican estado (`POST`, `PUT`, `DELETE`, `PATCH`).
+- **User-Agent configurable (`DESKTOP_USER_AGENT`):** añadido `GetDesktopUserAgent()` en `internal/auth/oauth.go` para permitir sobreescribir el `User-Agent` en `ExchangeCodeForTokens` y `RefreshOAuthToken`.
+- **Plantillas WebUI (`login.html`, `index.html`):** añadido soporte de modo oscuro y favicon en `login.html`, y carga de fuentes/Tailwind con `crossorigin` y `referrerpolicy="no-referrer"` sin `@import` externo.
 
 ## [v2.5.2] - 2026-11-15
 

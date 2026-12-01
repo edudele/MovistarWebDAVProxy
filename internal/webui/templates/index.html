@@ -15,9 +15,40 @@
             if (dark) document.documentElement.classList.add('dark');
         })();
     </script>
-    <style>/*TAILWIND_CSS*/</style>
+    <script src="https://cdn.tailwindcss.com"  referrerpolicy="no-referrer"></script>
+    <!-- Fuentes + Estilos locales -->  
     <style>
-        body { font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; background-color: #f8fafc; }
+        /* inter - latin como google fonts en vez de font-weight: 400 700;  woff2 Chrome 36+, Opera 23+, Firefox 39+, Safari 12+, iOS 10+ */
+        @font-face {
+        font-display: swap;
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 400;
+        src: url('/static/fonts/inter-v20-latin-400-700.woff2') format('woff2');
+        }
+        @font-face {
+        font-display: swap;
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 500;
+        src: url('/static/fonts/inter-v20-latin-400-700.woff2') format('woff2');
+        }
+        @font-face {
+        font-display: swap;
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 600;
+        src: url('/static/fonts/inter-v20-latin-400-700.woff2') format('woff2');
+        }
+        @font-face {
+        font-display: swap;
+        font-family: 'Inter';
+        font-style: normal;
+        font-weight: 700;
+        src: url('/static/fonts/inter-v20-latin-400-700.woff2') format('woff2');
+        }
+
+        body { font-family: 'Inter', sans-serif; background-color: #f8fafc; }
         .log-line { font-family: 'ui-monospace', 'SFMono-Regular', monospace; }
         .terminal-box::-webkit-scrollbar { width: 8px; }
         .terminal-box::-webkit-scrollbar-track { background: #0A0F1C; }
@@ -86,20 +117,44 @@
                 <p class="text-xs text-slate-500 mt-0.5">Proxy WebDAV nativo de alto rendimiento para Duplicati & HyperBackup</p>
             </div>
         </div>
-        <div class="flex items-center space-x-2 sm:space-x-2.5 flex-shrink-0">
+        <div class="flex flex-wrap items-center gap-2 sm:gap-2.5 flex-shrink-0">
+            <a id="explorer-header-btn" href="#" target="_blank" rel="noopener" class="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-full text-xs flex items-center space-x-1.5 transition border border-blue-200" title="Abrir explorador web de archivos">
+                <span>📁</span>
+                <span>Explorador</span>
+            </a>
             <button onclick="toggleTheme()" id="theme-toggle" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-full text-xs transition border border-slate-200" title="Cambiar entre modo claro y oscuro">🌙</button>
             <button onclick="openTelegramModal()" id="telegram-header-btn" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-full text-xs flex items-center space-x-1.5 transition border border-slate-200" title="Configurar alertas Telegram">
                 <span>✈️</span>
                 <span id="telegram-status-label">Telegram</span>
             </button>
             <span id="proxy-status" class="px-3 py-1.5 bg-slate-100 text-slate-600 font-semibold rounded-full text-xs">⚪ Comprobando...</span>
-            <button onclick="logout()" id="logout-btn" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-rose-50 text-slate-500 hover:text-rose-600 hover:border-rose-200 border border-slate-200 flex items-center justify-center transition shadow-sm" title="Cerrar sesión" aria-label="Cerrar sesión">
-                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <button onclick="logout()" id="logout-btn" type="button" class="hidden w-8 h-8 rounded-full bg-slate-100 hover:bg-rose-50 text-slate-500 hover:text-rose-600 hover:border-rose-200 border border-slate-200 flex items-center justify-center transition shadow-sm" title="Cerrar sesión" aria-label="Cerrar sesión">
+                <svg class="w-3.5 h-3.5 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
                 </svg>
             </button>
         </div>
     </header>
+
+    <!-- Aviso de nueva versión disponible -->
+    <div id="update-banner" class="hidden mb-6 bg-amber-50 border border-amber-300 text-amber-800 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div class="flex items-center space-x-3 text-xs sm:text-sm">
+            <span class="text-lg">🆕</span>
+            <div>
+                <span class="font-bold">Nueva versión disponible:</span>
+                <span id="update-banner-version" class="font-mono font-semibold px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded border border-amber-300 ml-1"></span>
+                <span class="text-amber-800 opacity-80 ml-1">(actual: {{.Version}})</span>
+            </div>
+        </div>
+        <div class="flex items-center space-x-2 self-end sm:self-auto">
+            <a id="update-banner-link" href="https://github.com/uniextra/MovistarWebDAVProxy/releases" target="_blank" rel="noopener" class="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-xl text-xs transition shadow-sm">
+                Ver Release en GitHub ↗
+            </a>
+            <button type="button" onclick="dismissUpdateBanner()" class="p-1.5 text-amber-800 hover:opacity-75 rounded-lg transition" title="Cerrar aviso" aria-label="Cerrar aviso">
+                ✕
+            </button>
+        </div>
+    </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
         <!-- Sesión web (modo web): sustituye a la tarjeta de dispositivo OAuth -->
@@ -174,6 +229,17 @@
                         <span class="font-medium">Puerto WebDAV (host):</span>
                         <span id="webdav-host-port" class="font-mono font-semibold">5050</span>
                     </div>
+                    <div class="flex justify-between items-center text-slate-600 gap-2">
+                        <span class="font-medium">Usuario WebDAV:</span>
+                        <span class="flex items-center gap-1.5"><span id="dav-user" class="font-mono font-semibold">••••</span>
+                        <button onclick="copyDav('user')" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px]">Copiar</button></span>
+                    </div>
+                    <div class="flex justify-between items-center text-slate-600 gap-2">
+                        <span class="font-medium">Contraseña WebDAV:</span>
+                        <span class="flex items-center gap-1.5"><span id="dav-pass" class="font-mono font-semibold break-all">••••••••</span>
+                        <button id="dav-pass-btn" onclick="toggleDavPass()" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px]">Mostrar</button>
+                        <button onclick="copyDav('password')" class="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 text-[10px]">Copiar</button></span>
+                    </div>
                     <div class="flex justify-between text-slate-600">
                         <span class="font-medium">Espacio en la Nube:</span>
                         <span id="cloud-storage-used" class="font-semibold text-blue-700">Consultando...</span>
@@ -196,20 +262,44 @@
         </div>
     </div>
 
-    <!-- Transferencias en curso -->
-    <div id="transfers-card" class="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
-        <div class="flex items-center justify-between mb-4">
-            <h2 class="text-lg font-semibold flex items-center"><span class="mr-2">⇅</span> Transferencias</h2>
-            <span id="tr-summary" class="text-xs text-slate-500">-</span>
+    <!-- Actividad en curso: copia con rclone (script externo), subidas y lecturas de la nube -->
+    <div id="copy-card" class="hidden bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <h2 class="text-lg font-semibold flex items-center"><span class="mr-2">⇅</span> Actividad en curso</h2>
+            <span id="cp-updated" class="text-xs text-slate-500">-</span>
         </div>
-        <div id="tr-empty" class="text-sm text-slate-500">Sin subidas ni descargas en curso.</div>
-        <div id="tr-up-box" class="hidden mb-4">
-            <h3 class="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Subiendo a la nube</h3>
-            <div id="tr-up" class="space-y-2"></div>
+        <div class="mb-4">
+            <div class="flex flex-wrap justify-between text-sm mb-1.5 gap-2">
+                <span class="font-semibold" id="cp-current">Sin copia en curso</span>
+                <span class="font-mono text-slate-600" id="cp-amount">-</span>
+            </div>
+            <div class="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                <div id="cp-bar" class="h-full bg-blue-600 transition-all" style="width:0%"></div>
+            </div>
+            <div class="flex flex-wrap justify-between text-xs text-slate-600 mt-1.5 gap-2">
+                <span>Velocidad: <span id="cp-speed" class="font-semibold">-</span></span>
+                <span>Tiempo restante: <span id="cp-eta" class="font-semibold">-</span></span>
+                <span>Errores: <span id="cp-errors" class="font-semibold">0</span></span>
+            </div>
         </div>
-        <div id="tr-down-box" class="hidden">
-            <h3 class="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Descargando</h3>
-            <div id="tr-down" class="space-y-2"></div>
+        <div id="cp-up-box" class="hidden mb-4">
+            <h3 class="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">⬆ Subiendo ahora</h3>
+            <div id="cp-up" class="space-y-2"></div>
+        </div>
+        <div id="cp-rd-box" class="hidden mb-4">
+            <h3 class="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">⬇ Leyendo ahora</h3>
+            <div id="cp-rd" class="space-y-2"></div>
+        </div>
+        <div id="cp-q-box" class="hidden mb-4">
+            <h3 class="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">⏳ En cola (esperando hueco de subida)</h3>
+            <div id="cp-q" class="space-y-2"></div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 pt-4 border-t border-slate-100 text-sm">
+            <span class="text-slate-600">Límite de ancho de banda: <span id="cp-bw" class="font-mono font-semibold">off</span></span>
+            <input id="cp-bw-input" type="text" placeholder="Ej: 20M" class="w-24 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs outline-none focus:border-blue-500">
+            <button onclick="setBWLimit(document.getElementById('cp-bw-input').value)" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg text-xs">Aplicar</button>
+            <button onclick="setBWLimit('off')" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs border border-slate-200">Sin límite</button>
+            <span class="text-xs text-slate-500">(en MB/s: 20M ≈ 160 Mbps)</span>
         </div>
     </div>
 
@@ -243,13 +333,10 @@
             </div>
             
             <div class="p-6 space-y-5 text-sm">
-                <!-- Selector dentro de modal -->
+                <!-- Proveedor: el elegido en la tarjeta «Dispositivo & Cuenta» (no se elige otra vez aquí) -->
                 <div class="bg-slate-50 p-3 rounded-xl border border-slate-200 flex items-center justify-between text-xs">
-                    <span class="text-slate-700 font-semibold">Proveedor seleccionado:</span>
-                    <div class="flex space-x-2">
-                        <button type="button" onclick="setProvider('movistar'); refreshOAuthLink();" id="modal-prov-movistar" class="px-3 py-1 rounded-lg font-semibold border border-blue-500 bg-blue-50 text-blue-700 transition">Movistar</button>
-                        <button type="button" onclick="setProvider('o2'); refreshOAuthLink();" id="modal-prov-o2" class="px-3 py-1 rounded-lg font-semibold border border-slate-200 bg-white text-slate-600 transition">O2 Cloud</button>
-                    </div>
+                    <span class="text-slate-700 font-semibold">Proveedor:</span>
+                    <span id="modal-prov-name" class="px-3 py-1 rounded-lg font-semibold border border-blue-500 bg-blue-50 text-blue-700">Movistar Cloud</span>
                 </div>
 
                 <!-- Paso 1 -->
@@ -372,8 +459,7 @@
             const step2Desc = document.getElementById('step2-desc');
             const btnM = document.getElementById('prov-btn-movistar');
             const btnO = document.getElementById('prov-btn-o2');
-            const mBtnM = document.getElementById('modal-prov-movistar');
-            const mBtnO = document.getElementById('modal-prov-o2');
+            const mName = document.getElementById('modal-prov-name');
 
             if (currentProvider === 'o2') {
                 if (badge) {
@@ -388,8 +474,10 @@
                 }
                 if (btnO) btnO.className = 'py-2 px-3 rounded-xl border border-sky-500 bg-sky-50 text-sky-700 font-semibold text-xs flex items-center justify-center space-x-1.5 transition shadow-sm';
                 if (btnM) btnM.className = 'py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-600 font-semibold text-xs flex items-center justify-center space-x-1.5 transition hover:bg-slate-100';
-                if (mBtnO) mBtnO.className = 'px-3 py-1 rounded-lg font-semibold border border-sky-500 bg-sky-50 text-sky-700 transition';
-                if (mBtnM) mBtnM.className = 'px-3 py-1 rounded-lg font-semibold border border-slate-200 bg-white text-slate-600 transition';
+                if (mName) {
+                    mName.textContent = 'O2 Cloud';
+                    mName.className = 'px-3 py-1 rounded-lg font-semibold border border-sky-500 bg-sky-50 text-sky-700';
+                }
             } else {
                 if (badge) {
                     badge.textContent = 'Movistar';
@@ -403,13 +491,16 @@
                 }
                 if (btnM) btnM.className = 'py-2 px-3 rounded-xl border border-blue-500 bg-blue-50 text-blue-700 font-semibold text-xs flex items-center justify-center space-x-1.5 transition shadow-sm';
                 if (btnO) btnO.className = 'py-2 px-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-600 font-semibold text-xs flex items-center justify-center space-x-1.5 transition hover:bg-slate-100';
-                if (mBtnM) mBtnM.className = 'px-3 py-1 rounded-lg font-semibold border border-blue-500 bg-blue-50 text-blue-700 transition';
-                if (mBtnO) mBtnO.className = 'px-3 py-1 rounded-lg font-semibold border border-slate-200 bg-white text-slate-600 transition';
+                if (mName) {
+                    mName.textContent = 'Movistar Cloud';
+                    mName.className = 'px-3 py-1 rounded-lg font-semibold border border-blue-500 bg-blue-50 text-blue-700';
+                }
             }
         }
 
         window.addEventListener('DOMContentLoaded', () => {
             updateProviderUI();
+            updateExplorerLink('5050');
             phoneInput.value = localStorage.getItem('mc_phone') || '';
             phoneInput.addEventListener('change', checkCredentials);
             checkCredentials();
@@ -418,8 +509,7 @@
             fetchLogs();
             logInterval = setInterval(fetchLogs, 2000);
             initWebMode();
-            refreshTransfers();
-            setInterval(refreshTransfers, 3000);
+            loadTelegramState();
         });
 
         // ---- Tema claro / oscuro ----
@@ -460,6 +550,8 @@
                     setInterval(refreshWebSession, 10000);
                 }
             } catch (err) {}
+            refreshCopyStatus();
+            startCopyEvents();
         }
 
         async function refreshWebSession() {
@@ -487,7 +579,7 @@
             document.getElementById('ws-expires').textContent = fmtTime(d.expires);
             document.getElementById('ws-renew').textContent = d.remember
                 ? (d.renewed_at ? 'sí · última ' + fmtTime(d.renewed_at) : 'sí')
-                : 'no (al iniciar sesión marca «recordarme» / «No cerrar sesión»)';
+                : 'no (entra con e-mail y «No cerrar sesión»)';
             const every = d.trash_empty_every && d.trash_empty_every !== '0s' ? 'se vacía cada ' + d.trash_empty_every.replace(/m0s$/, 'm').replace(/h0m$/, 'h') : 'vaciado automático desactivado';
             document.getElementById('ws-trash').textContent = every + (d.trash_emptied_at ? ' · última ' + fmtTime(d.trash_emptied_at) : '');
             const acc = d.account || {};
@@ -502,65 +594,123 @@
             accEl.classList.toggle('hidden', !parts.length);
         }
 
+        async function refreshCopyStatus() {
+            let d;
+            try { d = await (await fetch('/copy_status')).json(); } catch (err) { return; }
+            renderCopyStatus(d);
+        }
+
+        // Tiempo real: el proxy envía el estado en cuanto cambia (/copy_events). Si la
+        // conexión cae, se consulta cada 2 s hasta que el navegador la recupera.
+        let lastCopyStatus = null;
+        function startCopyEvents() {
+            let fallback = null;
+            const poll = () => { if (!fallback) fallback = setInterval(refreshCopyStatus, 2000); };
+            if (!window.EventSource) { refreshCopyStatus(); poll(); return; }
+            const es = new EventSource('/copy_events');
+            es.onmessage = (ev) => {
+                if (fallback) { clearInterval(fallback); fallback = null; }
+                try { renderCopyStatus(JSON.parse(ev.data)); } catch (err) {}
+            };
+            es.onerror = poll;
+        }
+
+        function renderCopyStatus(d) {
+            lastCopyStatus = d;
+            const card = document.getElementById('copy-card');
+            if (!d.enabled) { card.classList.add('hidden'); return; }
+            card.classList.remove('hidden');
+
+            const pct = parseInt(d.percent, 10);
+            document.getElementById('cp-current').textContent = d.current ? 'Copiando: ' + d.current : 'Sin copia en curso';
+            document.getElementById('cp-amount').textContent = d.transferred ? `${d.transferred} / ${d.total} (${d.percent}%)` : '-';
+            document.getElementById('cp-bar').style.width = (isNaN(pct) ? 0 : pct) + '%';
+            document.getElementById('cp-speed').textContent = d.current && d.speed ? d.speed : '-';
+            document.getElementById('cp-eta').textContent = d.current && d.eta ? d.eta : '-';
+            document.getElementById('cp-errors').textContent = d.error_count || 0;
+            document.getElementById('cp-updated').textContent = d.stats_at ? 'Actualizado: ' + d.stats_at : '-';
+            document.getElementById('cp-bw').textContent = d.bwlimit || 'off';
+
+            // Sin copia informada por un cliente, la cabecera resume lo que el proxy está
+            // subiendo: carpeta, velocidad y cuándo acaba.
+            const ups = (d.uploading || []).filter(t => !t.idle);
+            if (!d.current && ups.length) {
+                const dirs = [...new Set(ups.map(t => t.name.includes('/') ? t.name.slice(0, t.name.lastIndexOf('/')) : '/'))];
+                let where = dirs[0];
+                if (dirs.length > 1) {
+                    const parts = dirs.map(x => x.split('/'));
+                    const common = [];
+                    for (let i = 0; parts.every(p => p[i] !== undefined && p[i] === parts[0][i]); i++) common.push(parts[0][i]);
+                    where = (common.join('/') || 'varias carpetas') + ` (${dirs.length} carpetas)`;
+                }
+                const size = ups.reduce((a, t) => a + (t.size || 0), 0), done = ups.reduce((a, t) => a + (t.bytes || 0), 0);
+                const speed = d.upload_speed || ups.reduce((a, t) => a + (t.speed || 0), 0);
+                const pctUp = size ? Math.floor(done * 100 / size) : 0;
+                document.getElementById('cp-current').textContent = `Subiendo ${ups.length} archivo(s) a ${where}`;
+                document.getElementById('cp-amount').textContent = `${fmtBytes(done)} / ${fmtBytes(size)} (${pctUp}%)`;
+                document.getElementById('cp-bar').style.width = pctUp + '%';
+                document.getElementById('cp-speed').textContent = fmtBytes(speed) + '/s';
+                document.getElementById('cp-eta').textContent = speed > 0 ? fmtETA(Math.round((size - done) / speed)) + ' (lo que está subiendo ahora)' : '-';
+            }
+            renderTransfers('cp-up-box', 'cp-up', d.uploading, 'bg-blue-500');
+            renderTransfers('cp-rd-box', 'cp-rd', d.reading, 'bg-emerald-500');
+            renderTransfers('cp-q-box', 'cp-q', d.queued || [], 'bg-amber-500');
+            if (d.current && d.upload_speed) document.getElementById('cp-speed').textContent = fmtBytes(d.upload_speed) + '/s';
+
+        }
+
         function fmtBytes(n) {
             if (!n) return '0 B';
-            const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-            const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
-            return (n / Math.pow(1024, i)).toFixed(i ? 1 : 0) + ' ' + u[i];
+            const u = ['B','KiB','MiB','GiB','TiB']; let i = 0;
+            while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+            return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+        }
+        function fmtETA(s) {
+            if (s === null || s === undefined) return '-';
+            const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+            return h ? `${h}h ${m}m` : (m ? `${m}m ${sec}s` : `${sec}s`);
+        }
+        function renderTransfers(boxId, listId, items, color) {
+            const box = document.getElementById(boxId), list = document.getElementById(listId);
+            list.replaceChildren();
+            if (!items || !items.length) { box.classList.add('hidden'); return; }
+            box.classList.remove('hidden');
+            items.forEach(t => {
+                const row = document.createElement('div');
+                row.className = 'text-xs';
+                const top = document.createElement('div');
+                top.className = 'flex justify-between gap-3 mb-1';
+                const name = document.createElement('span');
+                name.className = 'font-medium text-slate-800 truncate';
+                name.textContent = t.name;
+                name.title = t.name;
+                const info = document.createElement('span');
+                info.className = 'font-mono text-slate-500 whitespace-nowrap';
+                info.textContent = t.idle
+                    ? `en búfer · hace ${fmtETA(t.idle_seconds)}`
+                    : `${t.percentage}% · ${fmtBytes(t.bytes)} / ${fmtBytes(t.size)} · ${fmtBytes(t.speed)}/s · ${fmtETA(t.eta)}`;
+                if (t.idle) row.style.opacity = '0.6';
+                top.append(name, info);
+                const bar = document.createElement('div');
+                bar.className = 'w-full h-1.5 bg-slate-100 rounded-full overflow-hidden';
+                const fill = document.createElement('div');
+                fill.className = 'h-full transition-all ' + color;
+                fill.style.width = Math.min(100, Math.max(0, t.percentage)) + '%';
+                bar.appendChild(fill);
+                row.append(top, bar);
+                list.appendChild(row);
+            });
         }
 
-        function fmtSecs(s) {
-            if (s == null) return '';
-            if (s < 60) return s + ' s';
-            if (s < 3600) return Math.round(s / 60) + ' min';
-            return Math.floor(s / 3600) + ' h ' + Math.round((s % 3600) / 60) + ' min';
-        }
-
-        // Subidas a la nube y descargas servidas por el proxy. Una descarga terminada
-        // sigue visible unos minutos como "en búfer": el cliente suele tener lo leído.
-        async function refreshTransfers() {
-            let d;
-            try { d = await (await fetch('/transfers')).json(); } catch (err) { return; }
-            const list = d.transfers || [];
-            const ups = list.filter(t => t.kind === 'upload'), downs = list.filter(t => t.kind === 'download');
-            const render = (boxId, listId, items, color) => {
-                const box = document.getElementById(boxId), el = document.getElementById(listId);
-                box.classList.toggle('hidden', !items.length);
-                el.replaceChildren(...items.map(t => {
-                    const row = document.createElement('div');
-                    row.className = 'text-xs' + (t.idle ? ' opacity-60' : '');
-                    const head = document.createElement('div');
-                    head.className = 'flex justify-between gap-3 mb-1';
-                    const name = document.createElement('span');
-                    name.className = 'font-mono truncate';
-                    name.title = t.path;
-                    name.textContent = t.path;
-                    const info = document.createElement('span');
-                    info.className = 'shrink-0 text-slate-500';
-                    const parts = [];
-                    if (t.size) parts.push(t.percentage + '% de ' + fmtBytes(t.size));
-                    if (t.idle) parts.push('en búfer · hace ' + fmtSecs(t.idle_seconds));
-                    else if (t.speed) parts.push(fmtBytes(t.speed) + '/s');
-                    if (!t.idle && t.eta != null) parts.push('quedan ' + fmtSecs(t.eta));
-                    info.textContent = parts.join(' · ');
-                    head.append(name, info);
-                    const bar = document.createElement('div');
-                    bar.className = 'h-1.5 bg-slate-100 rounded-full overflow-hidden';
-                    const fill = document.createElement('div');
-                    fill.className = 'h-full ' + color;
-                    fill.style.width = (t.percentage || 0) + '%';
-                    bar.append(fill);
-                    row.append(head, bar);
-                    return row;
-                }));
-            };
-            render('tr-up-box', 'tr-up', ups, 'bg-blue-500');
-            render('tr-down-box', 'tr-down', downs, 'bg-emerald-500');
-            document.getElementById('tr-empty').classList.toggle('hidden', list.length > 0);
-            const speed = list.filter(t => !t.idle).reduce((a, t) => a + (t.speed || 0), 0);
-            document.getElementById('tr-summary').textContent = list.length
-                ? `${ups.length} subiendo · ${downs.filter(t => !t.idle).length} descargando` + (speed ? ' · ' + fmtBytes(speed) + '/s' : '')
-                : '-';
+        async function setBWLimit(rate) {
+            rate = (rate || '').trim();
+            if (!rate) return;
+            try {
+                const res = await fetch('/copy_bwlimit', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({rate})});
+                const data = await res.json();
+                if (data.status === 'ok') { showToast('Límite de ancho de banda: ' + data.bwlimit); refreshCopyStatus(); }
+                else showToast(data.message || 'No se pudo aplicar', 'error');
+            } catch (err) { showToast('No se pudo aplicar', 'error'); }
         }
 
         async function checkCredentials() {
@@ -580,19 +730,7 @@
                         localStorage.setItem('mc_provider', data.provider);
                         updateProviderUI();
                     }
-                    if (data.telegram_configured) {
-                        const tgLabel = document.getElementById('telegram-status-label');
-                        if (tgLabel) tgLabel.textContent = 'Telegram (Activo)';
-                    }
-                    const tgTok = document.getElementById('tg-token-input');
-                    if (tgTok) {
-                        tgTok.value = '';
-                        tgTok.placeholder = data.telegram_token_masked ? `Configurado (${data.telegram_token_masked}) — deja vacío para mantener` : '123456789:ABCdefGHIjklMNOpqrsTUVwxyz';
-                    }
-                    if (data.telegram_chat_id) {
-                        const tgChat = document.getElementById('tg-chat-input');
-                        if (tgChat) tgChat.value = data.telegram_chat_id;
-                    }
+                    showTelegramState(data);
                     if (data.has_credentials || data.has_device_token) {
                         loadStorageInfo(phone);
                     } else {
@@ -630,6 +768,7 @@
                     return;
                 }
                 const data = await res.json();
+                handleUpdateNotification(data);
                 const logoutBtn = document.getElementById('logout-btn');
                 if (logoutBtn && typeof data.auth_enabled === 'boolean') {
                     if (data.auth_enabled) {
@@ -642,6 +781,7 @@
                 if (webdavPort && data.webdav_host_port) {
                     webdavPort.textContent = data.webdav_host_port;
                 }
+                updateExplorerLink(data.webdav_host_port || '5050');
                 if (data.status === 'running') {
                     startBtn.disabled = true;
                     stopBtn.disabled = false;
@@ -740,23 +880,6 @@
         async function stopProxy() {
             await fetch('/stop', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
             checkStatus();
-        }
-
-        async function refreshOAuthLink() {
-            const phone = phoneInput.value.trim();
-            if (!phone) return;
-            try {
-                const res = await fetch('/start_login', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({phone, provider: currentProvider})
-                });
-                const data = await res.json();
-                if (data.status === 'ok' && data.auth_url) {
-                    currentAuthURL = data.auth_url;
-                    oauthLinkBtn.href = data.auth_url;
-                }
-            } catch (err) {}
         }
 
         async function openOAuthModal() {
@@ -897,6 +1020,23 @@
             document.getElementById('telegramModal').classList.remove('hidden');
         }
 
+        // Estado de Telegram en la cabecera y en el formulario (con o sin cuenta por teléfono).
+        function showTelegramState(data) {
+            const tgLabel = document.getElementById('telegram-status-label');
+            if (tgLabel) tgLabel.textContent = data.telegram_configured ? 'Telegram (Activo)' : 'Telegram';
+            const tgTok = document.getElementById('tg-token-input');
+            if (tgTok) {
+                tgTok.value = '';
+                tgTok.placeholder = data.telegram_token_masked ? `Configurado (${data.telegram_token_masked}) — deja vacío para mantener` : '123456789:ABCdefGHIjklMNOpqrsTUVwxyz';
+            }
+            const tgChat = document.getElementById('tg-chat-input');
+            if (tgChat && data.telegram_chat_id) tgChat.value = data.telegram_chat_id;
+        }
+        async function loadTelegramState() {
+            try { const d = await (await fetch('/telegram_status')).json(); if (d.status === 'ok') showTelegramState(d); } catch (e) {}
+        }
+
+
         function closeTelegramModal() {
             document.getElementById('telegramModal').classList.add('hidden');
         }
@@ -944,8 +1084,7 @@
                 const data = await res.json();
                 if (data.status === 'ok') {
                     showToast('Ajustes de Telegram guardados.', 'success');
-                    const tgLabel = document.getElementById('telegram-status-label');
-                    if (tgLabel) tgLabel.textContent = token && chat ? 'Telegram (Activo)' : 'Telegram';
+                    loadTelegramState();
                     closeTelegramModal();
                 } else {
                     showToast(data.message || 'Error al guardar ajustes', 'error');
@@ -1002,10 +1141,56 @@
             }
         }
 
+        let currentLatestRelease = '';
+        function dismissUpdateBanner() {
+            const banner = document.getElementById('update-banner');
+            if (banner) banner.classList.add('hidden');
+            if (currentLatestRelease) {
+                try { sessionStorage.setItem('mc_update_dismissed_' + currentLatestRelease, '1'); } catch (e) {}
+            }
+        }
+
+        function handleUpdateNotification(data) {
+            const banner = document.getElementById('update-banner');
+            if (!banner) return;
+            if (!data || !data.update_available || !data.latest_version) {
+                banner.classList.add('hidden');
+                return;
+            }
+            currentLatestRelease = data.latest_version;
+            const verEl = document.getElementById('update-banner-version');
+            if (verEl) verEl.textContent = data.latest_version;
+            const linkEl = document.getElementById('update-banner-link');
+            if (linkEl && data.release_url) linkEl.href = data.release_url;
+
+            let dismissed = false;
+            let notifiedInSession = false;
+            try {
+                dismissed = sessionStorage.getItem('mc_update_dismissed_' + data.latest_version) === '1';
+                notifiedInSession = sessionStorage.getItem('mc_update_notified_' + data.latest_version) === '1';
+            } catch (e) {}
+
+            if (!dismissed) {
+                banner.classList.remove('hidden');
+            }
+
+            if (!notifiedInSession && data.notify_update_session !== false) {
+                try { sessionStorage.setItem('mc_update_notified_' + data.latest_version, '1'); } catch (e) {}
+                showToast(`🆕 Nueva versión ${data.latest_version} disponible en GitHub.`, 'warning', 8000);
+            }
+        }
+
+        function updateExplorerLink(port) {
+            const btn = document.getElementById('explorer-header-btn');
+            if (!btn) return;
+            const p = String(port || '5050').trim() || '5050';
+            btn.href = window.location.protocol + '//' + window.location.hostname + ':' + p + '/';
+        }
+
         function logout() {
-            fetch('/logout', { method: 'POST' }).finally(() => {
-                window.location.href = '/login';
-            });
+            const btn = document.getElementById('logout-btn');
+            if (btn) btn.disabled = true;
+            window.location.href = '/logout';
         }
     </script>
 </body>

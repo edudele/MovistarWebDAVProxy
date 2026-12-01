@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,10 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"movistar-webdav-proxy/internal/cache"
 	"movistar-webdav-proxy/internal/config"
 	"movistar-webdav-proxy/internal/sapi"
+	"movistar-webdav-proxy/internal/updater"
 	"movistar-webdav-proxy/internal/webdav"
 )
 
@@ -644,5 +649,761 @@ func TestWebUI_Login_CSRFProtection(t *testing.T) {
 
 	if proxyRec.Code != http.StatusSeeOther {
 		t.Errorf("expected 303 on valid X-Forwarded-Host match, got %d", proxyRec.Code)
+	}
+}
+
+func TestWebUI_Logout_DirectNavigationAndResidualBasicAuth(t *testing.T) {
+	handler, _ := setupTestWebUI(t, config.AuthConfig{
+		Username: "admin",
+		Password: "secretpassword",
+	})
+
+	// 1. Iniciar sesión mediante formulario
+	loginReq := httptest.NewRequest("POST", "/login", strings.NewReader("username=admin&password=secretpassword"))
+	loginReq.Host = "localhost:5000"
+	loginReq.Header.Set("Origin", "http://localhost:5000")
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+
+	if loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("login failed: code %d", loginRec.Code)
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.Value != "" {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("session cookie not set")
+	}
+
+	// 2. Acceso a / con la cookie -> 200 OK
+	panelReq := httptest.NewRequest("GET", "/", nil)
+	panelReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	panelReq.AddCookie(sessionCookie)
+	panelRec := httptest.NewRecorder()
+	handler.ServeHTTP(panelRec, panelReq)
+	if panelRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on panel with session cookie, got %d", panelRec.Code)
+	}
+
+	// 3. Cerrar sesión vía GET /logout (navegación directa del botón)
+	logoutReq := httptest.NewRequest("GET", "/logout", nil)
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	handler.ServeHTTP(logoutRec, logoutReq)
+
+	if logoutRec.Code != http.StatusSeeOther || logoutRec.Header().Get("Location") != "/login" {
+		t.Errorf("expected 303 -> /login on GET /logout, got %d -> %s", logoutRec.Code, logoutRec.Header().Get("Location"))
+	}
+
+	// Verificar cookie eliminada
+	var clearedCookie *http.Cookie
+	for _, c := range logoutRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			clearedCookie = c
+			break
+		}
+	}
+	if clearedCookie == nil || clearedCookie.MaxAge >= 0 {
+		t.Errorf("expected session cookie to be cleared on logout")
+	}
+
+	// 4. Si el navegador visita /login con cabecera Basic Auth residual -> debe mostrar la página de login (200), NO redirigir a /
+	loginPageReq := httptest.NewRequest("GET", "/login", nil)
+	loginPageReq.SetBasicAuth("admin", "secretpassword")
+	loginPageRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginPageRec, loginPageReq)
+
+	if loginPageRec.Code != http.StatusOK {
+		t.Errorf("expected 200 on /login despite residual Basic Auth, got %d", loginPageRec.Code)
+	}
+	if !strings.Contains(loginPageRec.Body.String(), "Iniciar Sesión") {
+		t.Errorf("expected login page to be rendered")
+	}
+
+	// 5. Si el navegador intenta navegar a / sin cookie pero con Basic Auth residual -> debe redirigir a /login (303)
+	blockedPanelReq := httptest.NewRequest("GET", "/", nil)
+	blockedPanelReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	blockedPanelReq.SetBasicAuth("admin", "secretpassword")
+	blockedPanelRec := httptest.NewRecorder()
+	handler.ServeHTTP(blockedPanelRec, blockedPanelReq)
+
+	if blockedPanelRec.Code != http.StatusSeeOther || blockedPanelRec.Header().Get("Location") != "/login" {
+		t.Errorf("expected 303 -> /login for browser navigation without session cookie, got %d -> %s", blockedPanelRec.Code, blockedPanelRec.Header().Get("Location"))
+	}
+}
+
+func TestWebUI_CompleteLogin_O2_CapturesSAPISession(t *testing.T) {
+	tmpDir := t.TempDir()
+	origTokensDir := config.TokensDir
+	config.TokensDir = tmpDir
+	t.Cleanup(func() { config.TokensDir = origTokensDir })
+
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  "o2-access-token-123",
+			"refresh_token": "o2-refresh-token-456",
+			"expires_in":    3600,
+			"token_type":    "Bearer",
+		})
+	}))
+	defer tokenServer.Close()
+	t.Setenv("OAUTH_TOKEN_URL", tokenServer.URL)
+
+	syncDone := make(chan struct{})
+	var syncOnce sync.Once
+	sapiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/login/oauth") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"validationkey": "o2-sapi-valkey",
+					"jsessionid":    "o2-sapi-jsess",
+				},
+				"responsetime": 1794834400000,
+			})
+			return
+		}
+		if strings.Contains(r.URL.Path, "/profile/changes") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}})
+			syncOnce.Do(func() { close(syncDone) })
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{"status": "ok"}})
+	}))
+	defer sapiServer.Close()
+	t.Setenv("SAPI_BASE_URL", sapiServer.URL+"/sapi")
+
+	client, err := sapi.NewClient(config.AccountConfig{})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	authCfg := config.AuthConfig{AuthDisabled: true}
+	davSrv := webdav.NewServerWithAuth(client, authCfg)
+	t.Cleanup(func() {
+		select {
+		case <-syncDone:
+			time.Sleep(50 * time.Millisecond)
+		case <-time.After(1 * time.Second):
+		}
+		if ms := davSrv.MetadataStore(); ms != nil {
+			_ = ms.Close()
+		}
+	})
+	uiSrv := NewServerWithAuth(client, davSrv, authCfg)
+	handler := uiSrv.Routes()
+
+	// 1. /start_login for O2
+	startBody := strings.NewReader(`{"phone":"612345678","provider":"o2"}`)
+	startReq := httptest.NewRequest("POST", "/start_login", startBody)
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	handler.ServeHTTP(startRec, startReq)
+
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("/start_login failed with code %d: %s", startRec.Code, startRec.Body.String())
+	}
+
+	// 2. /complete_login with code for O2
+	completeBody := strings.NewReader(`{"phone":"612345678","provider":"o2","code_or_url":"test-code"}`)
+	completeReq := httptest.NewRequest("POST", "/complete_login", completeBody)
+	completeReq.Header.Set("Content-Type", "application/json")
+	completeRec := httptest.NewRecorder()
+	handler.ServeHTTP(completeRec, completeReq)
+
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("/complete_login failed with code %d: %s", completeRec.Code, completeRec.Body.String())
+	}
+
+	savedCfg := config.LoadAccountConfig("612345678")
+	if savedCfg.Provider != "o2" {
+		t.Errorf("Provider = %q, want o2", savedCfg.Provider)
+	}
+	if savedCfg.AccessToken != "o2-access-token-123" {
+		t.Errorf("AccessToken = %q, want o2-access-token-123", savedCfg.AccessToken)
+	}
+	if savedCfg.RefreshToken != "o2-refresh-token-456" {
+		t.Errorf("RefreshToken = %q, want o2-refresh-token-456", savedCfg.RefreshToken)
+	}
+	if savedCfg.ValidationKey != "o2-sapi-valkey" {
+		t.Errorf("ValidationKey = %q, want o2-sapi-valkey", savedCfg.ValidationKey)
+	}
+	if savedCfg.JSessionID != "o2-sapi-jsess" {
+		t.Errorf("JSessionID = %q, want o2-sapi-jsess", savedCfg.JSessionID)
+	}
+
+	clientCfg := client.GetConfig()
+	if clientCfg.AccessToken != "o2-access-token-123" {
+		t.Errorf("clientCfg.AccessToken = %q, want 'o2-access-token-123'", clientCfg.AccessToken)
+	}
+	if clientCfg.ValidationKey != "o2-sapi-valkey" {
+		t.Errorf("clientCfg.ValidationKey = %q, want 'o2-sapi-valkey'", clientCfg.ValidationKey)
+	}
+	if clientCfg.JSessionID != "o2-sapi-jsess" {
+		t.Errorf("clientCfg.JSessionID = %q, want 'o2-sapi-jsess'", clientCfg.JSessionID)
+	}
+}
+
+func TestWebUI_CompleteLogin_Movistar_CapturesSAPISession(t *testing.T) {
+	tmpDir := t.TempDir()
+	origTokensDir := config.TokensDir
+	config.TokensDir = tmpDir
+	t.Cleanup(func() { config.TokensDir = origTokensDir })
+
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  "mov-access-token-123",
+			"refresh_token": "mov-refresh-token-456",
+			"expires_in":    3600,
+			"token_type":    "Bearer",
+		})
+	}))
+	defer tokenServer.Close()
+	t.Setenv("OAUTH_TOKEN_URL", tokenServer.URL)
+
+	syncDone := make(chan struct{})
+	var syncOnce sync.Once
+	sapiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/login/oauth") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"data": map[string]interface{}{
+					"validationkey": "mov-sapi-valkey",
+					"jsessionid":    "mov-sapi-jsess",
+				},
+				"responsetime": 1794834400000,
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{"status": "ok"}})
+		if strings.Contains(r.URL.Path, "/profile/changes") {
+			syncOnce.Do(func() { close(syncDone) })
+		}
+	}))
+	defer sapiServer.Close()
+	t.Setenv("SAPI_BASE_URL", sapiServer.URL+"/sapi")
+
+	client, err := sapi.NewClient(config.AccountConfig{})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	authCfg := config.AuthConfig{AuthDisabled: true}
+	davSrv := webdav.NewServerWithAuth(client, authCfg)
+	t.Cleanup(func() {
+		select {
+		case <-syncDone:
+			time.Sleep(50 * time.Millisecond)
+		case <-time.After(1 * time.Second):
+		}
+		if ms := davSrv.MetadataStore(); ms != nil {
+			_ = ms.Close()
+		}
+	})
+	uiSrv := NewServerWithAuth(client, davSrv, authCfg)
+	handler := uiSrv.Routes()
+
+	// 1. /start_login for Movistar
+	startBody := strings.NewReader(`{"phone":"622334455","provider":"movistar"}`)
+	startReq := httptest.NewRequest("POST", "/start_login", startBody)
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	handler.ServeHTTP(startRec, startReq)
+
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("/start_login failed with code %d: %s", startRec.Code, startRec.Body.String())
+	}
+
+	// 2. /complete_login with code for Movistar
+	completeBody := strings.NewReader(`{"phone":"622334455","provider":"movistar","code_or_url":"test-code"}`)
+	completeReq := httptest.NewRequest("POST", "/complete_login", completeBody)
+	completeReq.Header.Set("Content-Type", "application/json")
+	completeRec := httptest.NewRecorder()
+	handler.ServeHTTP(completeRec, completeReq)
+
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("/complete_login failed with code %d: %s", completeRec.Code, completeRec.Body.String())
+	}
+
+	savedCfg := config.LoadAccountConfig("622334455")
+	if savedCfg.Provider != "movistar" {
+		t.Errorf("Provider = %q, want movistar", savedCfg.Provider)
+	}
+	if savedCfg.ValidationKey != "mov-sapi-valkey" {
+		t.Errorf("savedCfg.ValidationKey = %q, want 'mov-sapi-valkey'", savedCfg.ValidationKey)
+	}
+	if savedCfg.JSessionID != "mov-sapi-jsess" {
+		t.Errorf("savedCfg.JSessionID = %q, want 'mov-sapi-jsess'", savedCfg.JSessionID)
+	}
+}
+
+func TestWebUI_CompleteLogin_RejectsWhenSAPIReturns401(t *testing.T) {
+	tmpDir := t.TempDir()
+	origTokensDir := config.TokensDir
+	config.TokensDir = tmpDir
+	t.Cleanup(func() { config.TokensDir = origTokensDir })
+
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token":  "o2-access-token-123",
+			"refresh_token": "o2-refresh-token-456",
+			"expires_in":    3600,
+			"token_type":    "Bearer",
+		})
+	}))
+	defer tokenServer.Close()
+	t.Setenv("OAUTH_TOKEN_URL", tokenServer.URL)
+
+	syncCalled := false
+	sapiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/login/oauth") {
+			w.Header().Set("Server", "CloudFront")
+			w.Header().Set("X-Cache", "Error from cloudfront")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/profile/changes") {
+			syncCalled = true
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer sapiServer.Close()
+	t.Setenv("SAPI_BASE_URL", sapiServer.URL+"/sapi")
+
+	client, err := sapi.NewClient(config.AccountConfig{})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	authCfg := config.AuthConfig{AuthDisabled: true}
+	davSrv := webdav.NewServerWithAuth(client, authCfg)
+	davSrv.SetRunning(false)
+	uiSrv := NewServerWithAuth(client, davSrv, authCfg)
+	handler := uiSrv.Routes()
+
+	startReq := httptest.NewRequest("POST", "/start_login", strings.NewReader(`{"phone":"612345678","provider":"o2"}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	handler.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("/start_login failed with code %d: %s", startRec.Code, startRec.Body.String())
+	}
+
+	completeReq := httptest.NewRequest("POST", "/complete_login", strings.NewReader(`{"phone":"612345678","provider":"o2","code_or_url":"test-code"}`))
+	completeReq.Header.Set("Content-Type", "application/json")
+	completeRec := httptest.NewRecorder()
+	handler.ServeHTTP(completeRec, completeReq)
+
+	if completeRec.Code != http.StatusBadGateway {
+		t.Fatalf("/complete_login code = %d, want %d (body: %s)", completeRec.Code, http.StatusBadGateway, completeRec.Body.String())
+	}
+	if !strings.Contains(completeRec.Body.String(), `"status":"error"`) {
+		t.Errorf("expected error payload, got: %s", completeRec.Body.String())
+	}
+	if savedCfg := config.LoadAccountConfig("612345678"); savedCfg.AccessToken != "" || savedCfg.RefreshToken != "" {
+		t.Errorf("broken account config was persisted despite SAPI 401: %+v", savedCfg)
+	}
+	if client.HasCredentials() {
+		t.Errorf("client.HasCredentials() = true, want false after SAPI 401")
+	}
+	if davSrv.IsRunning() {
+		t.Errorf("davSrv.IsRunning() = true, want false after SAPI 401")
+	}
+	if syncCalled {
+		t.Errorf("initial sync was triggered despite SAPI 401")
+	}
+}
+
+func TestWebUI_UpdateNotificationOncePerSession(t *testing.T) {
+	tmpDir := t.TempDir()
+	origTokensDir := config.TokensDir
+	config.TokensDir = tmpDir
+	t.Cleanup(func() { config.TokensDir = origTokensDir })
+
+	releaseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"tag_name":   "v9.9.9",
+			"html_url":   updater.DefaultReleasesPageURL + "/tag/v9.9.9",
+			"draft":      false,
+			"prerelease": false,
+		})
+	}))
+	defer releaseServer.Close()
+
+	client, err := sapi.NewClient(config.AccountConfig{})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	authCfg := config.AuthConfig{Username: "admin", Password: "secretpassword"}
+	davSrv := webdav.NewServerWithAuth(client, authCfg)
+	uiSrv := NewServerWithAuth(client, davSrv, authCfg)
+
+	checker := updater.NewCheckerWithOptions(
+		releaseServer.URL,
+		filepath.Join(tmpDir, ".last_notified_release"),
+		func() string { return "v2.6.12" },
+		func(latestVer, currentVer, releaseURL string) error { return nil },
+	)
+	checker.CheckOnce(context.Background())
+	uiSrv.SetUpdateChecker(checker)
+
+	handler := uiSrv.Routes()
+
+	formData := url.Values{"username": {"admin"}, "password": {"secretpassword"}}
+	loginReq := httptest.NewRequest("POST", "/login", strings.NewReader(formData.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on login, got %d", loginRec.Code)
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected session cookie %s", sessionCookieName)
+	}
+
+	// First /status in session must set notify_update_session=true.
+	req1 := httptest.NewRequest("GET", "/status", nil)
+	req1.AddCookie(sessionCookie)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first /status returned %d", rec1.Code)
+	}
+	var st1 map[string]interface{}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &st1); err != nil {
+		t.Fatal(err)
+	}
+	if st1["update_available"] != true || st1["latest_version"] != "v9.9.9" || st1["notify_update_session"] != true {
+		t.Fatalf("unexpected first /status payload: %+v", st1)
+	}
+
+	// Second /status in same session must keep update_available=true but flip notify_update_session=false.
+	req2 := httptest.NewRequest("GET", "/status", nil)
+	req2.AddCookie(sessionCookie)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second /status returned %d", rec2.Code)
+	}
+	var st2 map[string]interface{}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &st2); err != nil {
+		t.Fatal(err)
+	}
+	if st2["update_available"] != true || st2["notify_update_session"] != false {
+		t.Fatalf("unexpected second /status payload: %+v", st2)
+	}
+
+	// /version must also expose release availability fields.
+	verReq := httptest.NewRequest("GET", "/version", nil)
+	verReq.AddCookie(sessionCookie)
+	verRec := httptest.NewRecorder()
+	handler.ServeHTTP(verRec, verReq)
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("/version returned %d", verRec.Code)
+	}
+	var verData map[string]interface{}
+	if err := json.Unmarshal(verRec.Body.Bytes(), &verData); err != nil {
+		t.Fatal(err)
+	}
+	if verData["update_available"] != true || verData["latest_version"] != "v9.9.9" {
+		t.Fatalf("unexpected /version payload: %+v", verData)
+	}
+}
+
+
+func TestStaticFilesPublicAccessAndDirectoryListing(t *testing.T) {
+	// Forzamos autenticación activada en el panel
+	authCfg := config.AuthConfig{
+		Username: "admin",
+		Password: "secretpassword",
+	}
+	srv := NewServerWithAuth(nil, nil, authCfg)
+	handler := srv.Routes()
+
+	t.Run("Fuente accesible sin sesión iniciada", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/static/fonts/inter-v20-latin-400-700.woff2", nil)
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("esperado 200 OK para la fuente sin sesión, obtenido %d", rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "max-age=31536000") {
+			t.Errorf("cabecera Cache-Control inesperada: %q", cc)
+		}
+		if rec.Body.Len() == 0 {
+			t.Error("el cuerpo de la fuente está vacío")
+		}
+
+		// validación de cabeceras de seguridad y MIME
+		if ct := rec.Header().Get("Content-Type"); ct != "font/woff2" {
+			t.Errorf("Content-Type esperado 'font/woff2', obtenido %q", ct)
+		}
+		if corp := rec.Header().Get("Cross-Origin-Resource-Policy"); corp != "same-origin" {
+			t.Errorf("Cross-Origin-Resource-Policy esperado 'same-origin', obtenido %q", corp)
+		}
+	})
+
+	t.Run("Listado de directorios bloqueado con 404", func(t *testing.T) {
+		paths := []string{"/static/", "/static/fonts/"}
+		for _, p := range paths {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("ruta %s: esperado 404 Not Found, obtenido %d", p, rec.Code)
+			}
+		}
+	})
+
+	t.Run("Path traversal sigue protegido por autenticación", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/static/../status", nil)
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+
+		// ServeMux limpia la ruta a /status (301) o el middleware exige auth (401)
+		if rec.Code == http.StatusOK {
+			t.Fatalf("fallo de seguridad: /static/../status devolvió 200 sin autenticación")
+		}
+	})
+}
+
+func TestWebUI_SharedBrowserSessionAndExplorerLink(t *testing.T) {
+	tmpDir := t.TempDir()
+	origTokensDir := config.TokensDir
+	config.TokensDir = tmpDir
+	t.Cleanup(func() { config.TokensDir = origTokensDir })
+
+	cfg := config.AccountConfig{
+		Provider: "movistar",
+		Phone:    "612345678",
+		DeviceID: "fol-secretdevice1234",
+	}
+	client, err := sapi.NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	ms, err := cache.NewMetadataStore(filepath.Join(tmpDir, "meta.db"))
+	if err != nil {
+		t.Fatalf("NewMetadataStore failed: %v", err)
+	}
+	t.Cleanup(func() { _ = ms.Close() })
+	_ = ms.SetSyncState("root_folder_id", "100")
+	_ = ms.SetInitialSync("cursor-1")
+	_ = ms.UpsertFolder(sapi.FolderItem{ID: 100, Name: "/", Magic: true})
+	_ = ms.UpsertFolder(sapi.FolderItem{ID: 200, Name: "Documentos", ParentID: 100})
+	_ = ms.UpsertFolder(sapi.FolderItem{ID: 201, Name: "Mis Documentos", ParentID: 100})
+
+	authCfg := config.AuthConfig{Username: "admin", Password: "secretpassword"}
+	davSrv := webdav.NewServerWithAuth(client, authCfg, ms)
+	if fs := davSrv.FS(); fs != nil {
+		fs.RecordSyncTime(time.Now())
+	}
+	uiSrv := NewServerWithAuth(client, davSrv, authCfg)
+	davSrv.SetBrowserAuth(uiSrv.BrowserAuth())
+	uiHandler := uiSrv.Routes()
+
+	// 1. El Dashboard sirve el enlace al Explorador
+	idxReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	idxReq.SetBasicAuth("admin", "secretpassword")
+	idxRec := httptest.NewRecorder()
+	uiHandler.ServeHTTP(idxRec, idxReq)
+	if idxRec.Code != http.StatusOK || !strings.Contains(idxRec.Body.String(), `id="explorer-header-btn"`) || !strings.Contains(idxRec.Body.String(), "updateExplorerLink") {
+		t.Fatalf("Dashboard debe incluir enlace al explorador: code=%d", idxRec.Code)
+	}
+
+	// 2. Navegador directo a :5050 GET / sin cookie -> redirige a /__login sin WWW-Authenticate Basic
+	davBrowserReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	davBrowserReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	davBrowserRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(davBrowserRec, davBrowserReq)
+	if davBrowserRec.Code != http.StatusSeeOther || davBrowserRec.Header().Get("Location") != "/__login?next=%2F" {
+		t.Fatalf("esperado 303 -> /__login?next=%%2F, recibido %d loc=%q", davBrowserRec.Code, davBrowserRec.Header().Get("Location"))
+	}
+	if davBrowserRec.Header().Get("WWW-Authenticate") != "" {
+		t.Errorf("no debe enviar WWW-Authenticate a navegación HTML: %q", davBrowserRec.Header().Get("WWW-Authenticate"))
+	}
+
+	// 3. Cliente WebDAV (PROPFIND / o GET / sin Accept: text/html) -> sigue exigiendo Basic Auth 401
+	pfReq := httptest.NewRequest("PROPFIND", "/", nil)
+	pfRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(pfRec, pfReq)
+	if pfRec.Code != http.StatusUnauthorized || !strings.Contains(pfRec.Header().Get("WWW-Authenticate"), "Basic") {
+		t.Fatalf("PROPFIND sin credenciales debe devolver 401 Basic, recibido %d (%q)", pfRec.Code, pfRec.Header().Get("WWW-Authenticate"))
+	}
+	cliGetReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	cliGetRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(cliGetRec, cliGetReq)
+	if cliGetRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET sin Accept text/html ni credenciales debe devolver 401, recibido %d", cliGetRec.Code)
+	}
+
+	// 4. Login en el Dashboard (:5000/login) genera cookie válida en WebDAV (:5050)
+	form := url.Values{"username": {"admin"}, "password": {"secretpassword"}}
+	uiLoginReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	uiLoginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiLoginRec := httptest.NewRecorder()
+	uiHandler.ServeHTTP(uiLoginRec, uiLoginReq)
+	if uiLoginRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login esperado 303, recibido %d", uiLoginRec.Code)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range uiLoginRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+			break
+		}
+	}
+	if sessCookie == nil || sessCookie.Value == "" {
+		t.Fatalf("POST /login no devolvió cookie %s", sessionCookieName)
+	}
+
+	davWithCookieReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	davWithCookieReq.AddCookie(sessCookie)
+	davWithCookieRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(davWithCookieRec, davWithCookieReq)
+	davBody := davWithCookieRec.Body.String()
+	if davWithCookieRec.Code != http.StatusOK || !strings.Contains(davBody, "Documentos") || !strings.Contains(davBody, `id="logoutBtn"`) {
+		t.Fatalf("GET / en WebDAV con cookie del Dashboard falló: %d body=%s", davWithCookieRec.Code, davBody)
+	}
+	if !strings.Contains(davBody, "/__static/fonts/inter-v20-latin-400-700.woff2") || !strings.Contains(davWithCookieRec.Header().Get("Content-Security-Policy"), "font-src 'self'") {
+		t.Errorf("el explorador debe usar la fuente offline /__static/fonts/ y CSP font-src 'self'")
+	}
+
+	// 5. Protección CSRF: petición mutante cross-site con cookie -> 403 Forbidden; same-origin -> pasa auth (404 porque no existe)
+	csrfReq := httptest.NewRequest(http.MethodDelete, "/noexiste.txt", nil)
+	csrfReq.AddCookie(sessCookie)
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("DELETE cross-site con cookie debía bloquearse con 403, recibido %d", csrfRec.Code)
+	}
+
+	sameOrigDel := httptest.NewRequest(http.MethodDelete, "/noexiste.txt", nil)
+	sameOrigDel.Host = "127.0.0.1:5050"
+	sameOrigDel.AddCookie(sessCookie)
+	sameOrigDel.Header.Set("Origin", "http://127.0.0.1:5050")
+	sameOrigDel.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameOrigRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(sameOrigRec, sameOrigDel)
+	if sameOrigRec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE same-origin con cookie debía pasar auth y devolver 404, recibido %d", sameOrigRec.Code)
+	}
+
+	// 6. Login directo en :5050/__login mantiene next seguro, bloquea open redirect y desbloquea :5000
+	getDavLogin := httptest.NewRequest(http.MethodGet, "/__login?next=%2FDocumentos", nil)
+	getDavLoginRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(getDavLoginRec, getDavLogin)
+	if getDavLoginRec.Code != http.StatusOK || !strings.Contains(getDavLoginRec.Body.String(), `action="/__login"`) {
+		t.Fatalf("GET /__login esperado 200 con action=/__login, recibido %d", getDavLoginRec.Code)
+	}
+	if !strings.Contains(getDavLoginRec.Body.String(), "/__static/fonts/inter-v20-latin-400-700.woff2") {
+		t.Errorf("GET /__login debe apuntar a /__static/fonts/inter-v20-latin-400-700.woff2")
+	}
+
+	// Fuente local en :5050 se sirve sin credenciales (200 font/woff2) y los directorios devuelven 404
+	fontReq := httptest.NewRequest(http.MethodGet, "/__static/fonts/inter-v20-latin-400-700.woff2", nil)
+	fontRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(fontRec, fontReq)
+	if fontRec.Code != http.StatusOK || fontRec.Header().Get("Content-Type") != "font/woff2" || !strings.Contains(fontRec.Header().Get("Cache-Control"), "max-age=31536000") || fontRec.Body.Len() == 0 {
+		t.Fatalf("GET /__static/fonts/... inesperado: code=%d ct=%q cc=%q len=%d", fontRec.Code, fontRec.Header().Get("Content-Type"), fontRec.Header().Get("Cache-Control"), fontRec.Body.Len())
+	}
+	staticDirReq := httptest.NewRequest(http.MethodGet, "/__static/", nil)
+	staticDirRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(staticDirRec, staticDirReq)
+	if staticDirRec.Code != http.StatusNotFound {
+		t.Errorf("listado /__static/ debe devolver 404, recibido %d", staticDirRec.Code)
+	}
+
+	for _, badNext := range []string{"//evil.com", `/\evil.com`, "https://evil.com"} {
+		postOpenRedirect := httptest.NewRequest(http.MethodPost, "/__login", strings.NewReader(url.Values{
+			"username": {"admin"}, "password": {"secretpassword"}, "next": {badNext},
+		}.Encode()))
+		postOpenRedirect.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		postOpenRec := httptest.NewRecorder()
+		davSrv.ServeHTTP(postOpenRec, postOpenRedirect)
+		if postOpenRec.Code != http.StatusSeeOther || postOpenRec.Header().Get("Location") != "/" {
+			t.Fatalf("open redirect %q debía normalizarse a '/', recibido %d loc=%q", badNext, postOpenRec.Code, postOpenRec.Header().Get("Location"))
+		}
+	}
+
+	postSpaceNext := httptest.NewRequest(http.MethodPost, "/__login", strings.NewReader(url.Values{
+		"username": {"admin"}, "password": {"secretpassword"}, "next": {"/Mis Documentos"},
+	}.Encode()))
+	postSpaceNext.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postSpaceRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(postSpaceRec, postSpaceNext)
+	if postSpaceRec.Code != http.StatusSeeOther || postSpaceRec.Header().Get("Location") != "/Mis%20Documentos" {
+		t.Fatalf("POST /__login con espacio debía codificarse a /Mis%%20Documentos, recibido %d loc=%q", postSpaceRec.Code, postSpaceRec.Header().Get("Location"))
+	}
+
+	postDavLogin := httptest.NewRequest(http.MethodPost, "/__login", strings.NewReader(url.Values{
+		"username": {"admin"}, "password": {"secretpassword"}, "next": {"/Documentos"},
+	}.Encode()))
+	postDavLogin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postDavRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(postDavRec, postDavLogin)
+	if postDavRec.Code != http.StatusSeeOther || postDavRec.Header().Get("Location") != "/Documentos" {
+		t.Fatalf("POST /__login esperado 303 -> /Documentos, recibido %d loc=%q", postDavRec.Code, postDavRec.Header().Get("Location"))
+	}
+	var davCookie *http.Cookie
+	for _, c := range postDavRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			davCookie = c
+			break
+		}
+	}
+	if davCookie == nil {
+		t.Fatalf("POST /__login no emitió cookie de sesión")
+	}
+
+	uiStatusReq := httptest.NewRequest(http.MethodGet, "/status", nil)
+	uiStatusReq.AddCookie(davCookie)
+	uiStatusRec := httptest.NewRecorder()
+	uiHandler.ServeHTTP(uiStatusRec, uiStatusReq)
+	if uiStatusRec.Code != http.StatusOK {
+		t.Fatalf("cookie de /__login debía autenticar :5000 /status, recibido %d", uiStatusRec.Code)
+	}
+
+	// 7. Logout desde :5050/__logout invalida la sesión en ambos lados
+	logoutReq := httptest.NewRequest(http.MethodPost, "/__logout", nil)
+	logoutReq.Host = "127.0.0.1:5050"
+	logoutReq.Header.Set("Origin", "http://127.0.0.1:5050")
+	logoutReq.Header.Set("Accept", "application/json")
+	logoutReq.AddCookie(davCookie)
+	logoutRec := httptest.NewRecorder()
+	davSrv.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("POST /__logout esperado 200 JSON, recibido %d", logoutRec.Code)
+	}
+
+	uiAfterLogout := httptest.NewRequest(http.MethodGet, "/status", nil)
+	uiAfterLogout.Header.Set("Accept", "application/json")
+	uiAfterLogout.AddCookie(davCookie)
+	uiAfterRec := httptest.NewRecorder()
+	uiHandler.ServeHTTP(uiAfterRec, uiAfterLogout)
+	if uiAfterRec.Code != http.StatusUnauthorized {
+		t.Fatalf("sesión debía quedar invalidada en :5000 tras /__logout, recibido %d", uiAfterRec.Code)
 	}
 }

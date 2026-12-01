@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +27,7 @@ import (
 	"movistar-webdav-proxy/internal/logger"
 	"movistar-webdav-proxy/internal/notifier"
 	"movistar-webdav-proxy/internal/sapi"
+	"movistar-webdav-proxy/internal/updater"
 	"movistar-webdav-proxy/internal/webdav"
 )
 
@@ -35,49 +37,51 @@ var indexHTML []byte
 //go:embed templates/login.html
 var loginHTML []byte
 
-// tailwindCSS es el CSS de Tailwind compilado en build (ver assets/). Se embebe
-// en el binario para que el panel no dependa de un CDN externo.
-//
-//go:embed assets/tailwind.min.css
-var tailwindCSS string
+//go:embed static
+var staticFiles embed.FS
 
 var loginTmpl = template.Must(template.New("login").Parse(string(loginHTML)))
 
 const (
 	maxBodyBytes       = 1 << 20 // 1 MB
-	loginStateTTL      = 10 * time.Minute
+	loginStateTTL      = 30 * time.Minute
 	maxPendingLogin    = 50
 	sessionCookieName  = "mc_webui_session"
 	defaultSessionTTL  = 24 * time.Hour
 	rememberSessionTTL = 30 * 24 * time.Hour
-	panelCSP           = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+	panelCSP           = "default-src 'self'; base-uri 'self'; form-action 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
 )
 
 type webSession struct {
-	Username  string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	Username        string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+	NotifiedRelease string
 }
 
 type loginPageData struct {
-	Version  string
-	Error    string
-	Username string
-	Tailwind template.CSS
+	Version        string
+	Error          string
+	Username       string
+	FormAction     string
+	Next           string
+	UseProxyStatic bool
 }
 
 type Server struct {
-	client       *sapi.Client
-	webdavServer *webdav.Server
-	notifier     *notifier.TelegramNotifier
-	loginMu      sync.Mutex
-	loginState   map[string]*pendingLogin
-	authCfg      config.AuthConfig
-	rateLimiter  *config.AuthRateLimiter
-	sessionMu    sync.RWMutex
-	sessions     map[string]*webSession
-	webLogin     http.Handler // vista de inicio de sesión de la web (modo web), bajo /web-login/
-	webStatus    func() map[string]interface{}
+	client        *sapi.Client
+	webdavServer  *webdav.Server
+	notifier      *notifier.TelegramNotifier
+	updateChecker *updater.Checker
+	loginMu       sync.Mutex
+	loginState    map[string]*pendingLogin
+	authCfg       config.AuthConfig
+	rateLimiter   *config.AuthRateLimiter
+	sessionMu     sync.RWMutex
+	sessions      map[string]*webSession
+	webLogin      http.Handler // vista de inicio de sesión de la web (modo web), bajo /web-login/
+	webRelogin    http.Handler // inicio de sesión aparte sin cerrar el actual, bajo /web-relogin/
+	webStatus     func() map[string]interface{}
 }
 
 // SetWebSessionStatus publica en /web_session el estado de la sesión web (modo web).
@@ -85,25 +89,16 @@ func (s *Server) SetWebSessionStatus(f func() map[string]interface{}) {
 	s.webStatus = f
 }
 
-// NotifySessionExpiring envía por Telegram el aviso previo a la caducidad de la
-// sesión web, si hay Telegram configurado.
-func (s *Server) NotifySessionExpiring(expires time.Time, left time.Duration, autoRenewal bool) {
-	if s.notifier == nil || !s.notifier.IsConfigured() {
-		return
-	}
-	provider := ""
-	if s.client != nil {
-		provider = s.client.GetConfig().Provider
-	}
-	if err := s.notifier.SendSessionExpiringAlert(provider, expires, left, autoRenewal); err != nil {
-		logger.Log("[Telegram] ⚠️ No se pudo enviar el aviso de caducidad próxima: %v", err)
-	}
-}
-
 // SetWebLogin publica en /web-login/ la vista remota para iniciar sesión en la web
 // de Movistar Cloud (modo web). Queda detrás de la autenticación del panel.
 func (s *Server) SetWebLogin(h http.Handler) {
 	s.webLogin = h
+}
+
+// SetWebRelogin publica en /web-relogin/ la vista para volver a iniciar sesión (p. ej.
+// con «No cerrar sesión») sin cerrar la sesión en uso. Detrás de la autenticación del panel.
+func (s *Server) SetWebRelogin(h http.Handler) {
+	s.webRelogin = h
 }
 
 type pendingLogin struct {
@@ -118,38 +113,16 @@ func NewServer(client *sapi.Client, webdavServer *webdav.Server) *Server {
 }
 
 func NewServerWithAuth(client *sapi.Client, webdavServer *webdav.Server, authCfg config.AuthConfig) *Server {
-	// Cargar Telegram desde el arranque. Antes solo se configuraba al abrir el
-	// panel, así que tras reiniciar el contenedor las alertas de sesión
-	// caducada nunca llegaban.
-	var botToken, chatID string
-	if client != nil {
-		cfg := client.GetConfig()
-		botToken, chatID = cfg.TelegramBotToken, cfg.TelegramChatID
-	}
-	if strings.TrimSpace(botToken) == "" {
-		botToken = os.Getenv("TELEGRAM_BOT_TOKEN")
-	}
-	if strings.TrimSpace(chatID) == "" {
-		chatID = os.Getenv("TELEGRAM_CHAT_ID")
-	}
-	if !config.ValidateBotToken(botToken) || !config.ValidateChatID(chatID) {
-		logger.Log("[Telegram] ⚠️ Credenciales de Telegram con formato inválido; las alertas quedan desactivadas hasta corregirlas en el panel.")
-		botToken, chatID = "", ""
-	}
-	tg := notifier.NewTelegramNotifier(botToken, chatID)
-	if tg.IsConfigured() {
-		logger.Log("[Telegram] 🔔 Alertas de sesión activas (chat %s).", logger.Mask(chatID))
-	} else {
-		logger.Log("[Telegram] ℹ️ Alertas de Telegram no configuradas: no se avisará si la sesión caduca.")
-	}
+	tg := notifier.NewTelegramNotifier("", "")
 	s := &Server{
-		client:       client,
-		webdavServer: webdavServer,
-		notifier:     tg,
-		loginState:   make(map[string]*pendingLogin),
-		authCfg:      authCfg,
-		rateLimiter:  config.NewAuthRateLimiter(10, time.Minute),
-		sessions:     make(map[string]*webSession),
+		client:        client,
+		webdavServer:  webdavServer,
+		notifier:      tg,
+		updateChecker: updater.NewChecker(),
+		loginState:    make(map[string]*pendingLogin),
+		authCfg:       authCfg,
+		rateLimiter:   config.NewAuthRateLimiter(10, time.Minute),
+		sessions:      make(map[string]*webSession),
 	}
 
 	if client != nil {
@@ -157,12 +130,6 @@ func NewServerWithAuth(client *sapi.Client, webdavServer *webdav.Server, authCfg
 			if s.notifier != nil && s.notifier.IsConfigured() {
 				cfg := client.GetConfig()
 				_ = s.notifier.SendSessionExpiredAlert(cfg.Provider, cfg.Phone, err.Error())
-			}
-		}
-		client.OnSessionRecovered = func(downtime time.Duration) {
-			if s.notifier != nil && s.notifier.IsConfigured() {
-				cfg := client.GetConfig()
-				_ = s.notifier.SendSessionRecoveredAlert(cfg.Provider, cfg.Phone, downtime)
 			}
 		}
 	}
@@ -203,28 +170,53 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/unlink", s.handleUnlink)
 	mux.HandleFunc("/test_telegram", s.handleTestTelegram)
 	mux.HandleFunc("/save_telegram", s.handleSaveTelegram)
+	mux.HandleFunc("/telegram_status", s.handleTelegramStatus)
 	mux.HandleFunc("/api/diagnostic/compare", s.handleDiagnosticCompare)
 	mux.HandleFunc("/diagnostic/compare", s.handleDiagnosticCompare)
 	if s.webLogin != nil {
 		mux.Handle("/web-login/", s.webLogin)
 	}
+	if s.webRelogin != nil {
+		mux.Handle("/web-relogin/", s.webRelogin)
+	}
 	mux.HandleFunc("/web_session", s.handleWebSession)
 	mux.HandleFunc("/transfers", s.handleTransfers)
+	mux.HandleFunc("/copy_status", s.handleCopyStatus)
+	mux.HandleFunc("/copy_events", s.handleCopyEvents)
+	mux.HandleFunc("/copy_bwlimit", s.handleCopyBWLimit)
+	mux.Handle("/static/", newStaticHandler("/static/"))
 
+	// ejecutamos el filtro de seguridad y autenticación
 	return s.securityMiddleware(mux)
+}
+
+func setPanelSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("Content-Security-Policy", panelCSP)
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), bluetooth=()")
 }
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "same-origin")
-		w.Header().Set("Content-Security-Policy", panelCSP)
+		setPanelSecurityHeaders(w)
 
-		// /health siempre accesible sin autenticación para healthchecks de Docker
-		if r.URL.Path == "/health" || r.URL.Path == "/favicon.ico" {
+		// /health (para healthchecks de Docker), favicon y recursos estáticos siempre accesibles sin autenticación
+		if r.URL.Path == "/health" || r.URL.Path == "/favicon.ico" || strings.HasPrefix(r.URL.Path, "/static/") {
 			next.ServeHTTP(w, r)
 			return
+		}
+
+
+		// Protección CSRF / Cross-Origin para métodos que modifican estado
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPatch {
+			if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" {
+				http.Error(w, "Forbidden (cross-site request)", http.StatusForbidden)
+				return
+			}
 		}
 
 		// Rutas públicas de autenticación web
@@ -238,16 +230,34 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if s.isAuthenticated(r) {
+		// 1. Sesión web activa por cookie (navegación del panel WebUI)
+		token := s.getSessionToken(r)
+		if token != "" && s.validateSession(token) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		// No autenticado
-		clientIP := config.ExtractClientIP(r)
+		// 2. Navegación web del navegador (requiere sesión interactiva mediante formulario en /login)
+		accept := strings.ToLower(r.Header.Get("Accept"))
+		isHTMLNav := strings.Contains(accept, "text/html")
 
-		// 1. Si el cliente envió cabecera de Basic Auth (e.g. curl o scripts automáticos con credenciales erróneas)
-		rawUser, _, _, hasAuth := config.ParseBasicAuthHeader(r.Header.Get("Authorization"))
+		// 3. Clientes no interactivos / API con cabecera Basic Auth
+		rawUser, cleanUser, pass, hasAuth := config.ParseBasicAuthHeader(r.Header.Get("Authorization"))
+		if hasAuth && s.authCfg.Validate(cleanUser, pass) {
+			if !isHTMLNav {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		// 4. Si es navegación web en el navegador sin sesión activa -> redirigir a /login
+		if isHTMLNav {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+
+		// 5. No autenticado para peticiones API / scripts
+		clientIP := config.ExtractClientIP(r)
 		if hasAuth {
 			s.rateLimiter.RecordFailure(clientIP)
 			logger.Log("[WebUI] 🔒 Intento de acceso Basic Auth fallido al panel desde %s (usuario: %s)", clientIP, logger.Mask(rawUser))
@@ -256,14 +266,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// 2. Si es una petición de navegación web (GET a "/" o con Accept: text/html)
-		accept := strings.ToLower(r.Header.Get("Accept"))
-		if r.Method == http.MethodGet && (r.URL.Path == "/" || strings.Contains(accept, "text/html")) {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
-			return
-		}
-
-		// 3. Para peticiones AJAX / API sin cabecera de autenticación, devolver 401 Unauthorized sin WWW-Authenticate para evitar el popup del navegador
+		// 6. Para peticiones AJAX / API sin cabecera de autenticación, devolver 401 Unauthorized sin popup
 		jsonResponse(w, http.StatusUnauthorized, map[string]interface{}{
 			"status":  "error",
 			"message": "Autenticación requerida. Inicia sesión en /login",
@@ -378,6 +381,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) boo
 
 func jsonResponse(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
+	// PDTE revisar peticiones API, pero asegura se sirvan frescas
+	//w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }
@@ -390,7 +395,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	rendered := bytes.ReplaceAll(indexHTML, []byte("{{.Version}}"), []byte(config.Version))
-	rendered = bytes.ReplaceAll(rendered, []byte("/*TAILWIND_CSS*/"), []byte(tailwindCSS))
 	_, _ = w.Write(rendered)
 }
 
@@ -525,16 +529,28 @@ func isJSONRequest(r *http.Request) bool {
 	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
 }
 
-func (s *Server) renderLoginPage(w http.ResponseWriter, r *http.Request, errMsg, username string) {
+func (s *Server) resolveLocalRedirect(raw string) string {
+	if s == nil || s.webdavServer == nil || strings.TrimSpace(raw) == "" {
+		return "/"
+	}
+	return s.webdavServer.CanonicalBrowserPath(raw)
+}
+
+func (s *Server) renderLoginPage(w http.ResponseWriter, r *http.Request, errMsg, username, formAction, nextTarget string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodHead {
 		return
 	}
+	if formAction == "" {
+		formAction = "/login"
+	}
 	data := loginPageData{
-		Version:  config.Version,
-		Error:    errMsg,
-		Username: username,
-		Tailwind: template.CSS(tailwindCSS),
+		Version:        config.Version,
+		Error:          errMsg,
+		Username:       username,
+		FormAction:     formAction,
+		Next:           s.resolveLocalRedirect(nextTarget),
+		UseProxyStatic: formAction == "/__login",
 	}
 	if err := loginTmpl.Execute(w, data); err != nil {
 		logger.Log("[WebUI] ❌ Error renderizando plantilla de login: %v", err)
@@ -542,15 +558,21 @@ func (s *Server) renderLoginPage(w http.ResponseWriter, r *http.Request, errMsg,
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	s.handleLoginWithAction(w, r, "/login")
+}
+
+func (s *Server) handleLoginWithAction(w http.ResponseWriter, r *http.Request, formAction string) {
+	nextTarget := s.resolveLocalRedirect(r.URL.Query().Get("next"))
 	if !s.authCfg.IsEnabled() {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Redirect(w, r, nextTarget, http.StatusSeeOther)
 		return
 	}
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		if s.isAuthenticated(r) {
-			http.Redirect(w, r, "/", http.StatusSeeOther)
+		token := s.getSessionToken(r)
+		if token != "" && s.validateSession(token) {
+			http.Redirect(w, r, nextTarget, http.StatusSeeOther)
 			return
 		}
 		clientIP := config.ExtractClientIP(r)
@@ -559,7 +581,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			errMsg = "Demasiados intentos fallidos. Por seguridad, tu IP ha sido bloqueada temporalmente. Espera unos minutos."
 		}
-		s.renderLoginPage(w, r, errMsg, "")
+		s.renderLoginPage(w, r, errMsg, "", formAction, nextTarget)
 
 	case http.MethodPost:
 		if !validateSameOrigin(r) {
@@ -567,7 +589,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				jsonResponse(w, http.StatusForbidden, map[string]interface{}{"status": "error", "message": "Origen no permitido (CSRF)"})
 			} else {
 				w.WriteHeader(http.StatusForbidden)
-				s.renderLoginPage(w, r, "Origen de solicitud no permitido (CSRF)", "")
+				s.renderLoginPage(w, r, "Origen de solicitud no permitido (CSRF)", "", formAction, nextTarget)
 			}
 			return
 		}
@@ -584,7 +606,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.WriteHeader(http.StatusTooManyRequests)
-			s.renderLoginPage(w, r, "Demasiados intentos fallidos. Por seguridad, tu IP ha sido bloqueada temporalmente. Espera unos minutos.", "")
+			s.renderLoginPage(w, r, "Demasiados intentos fallidos. Por seguridad, tu IP ha sido bloqueada temporalmente. Espera unos minutos.", "", formAction, nextTarget)
 			return
 		}
 
@@ -611,11 +633,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		} else {
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
-				s.renderLoginPage(w, r, "Error al procesar el formulario", "")
+				s.renderLoginPage(w, r, "Error al procesar el formulario", "", formAction, nextTarget)
 				return
 			}
 			username = r.FormValue("username")
 			password = r.FormValue("password")
+			if formNext := r.FormValue("next"); formNext != "" {
+				nextTarget = s.resolveLocalRedirect(formNext)
+			}
 			rememberVal := strings.ToLower(strings.TrimSpace(r.FormValue("remember")))
 			remember = rememberVal == "1" || rememberVal == "true" || rememberVal == "on" || rememberVal == "yes"
 		}
@@ -632,7 +657,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.WriteHeader(http.StatusUnauthorized)
-			s.renderLoginPage(w, r, "Usuario o contraseña incorrectos", username)
+			s.renderLoginPage(w, r, "Usuario o contraseña incorrectos", username, formAction, nextTarget)
 			return
 		}
 
@@ -648,7 +673,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.WriteHeader(http.StatusInternalServerError)
-			s.renderLoginPage(w, r, "Error interno del servidor", username)
+			s.renderLoginPage(w, r, "Error interno del servidor", username, formAction, nextTarget)
 			return
 		}
 
@@ -658,12 +683,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if isJSONRequest(r) {
 			jsonResponse(w, http.StatusOK, map[string]interface{}{
 				"status":   "ok",
-				"redirect": "/",
+				"redirect": nextTarget,
 			})
 			return
 		}
 
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Redirect(w, r, nextTarget, http.StatusSeeOther)
 
 	default:
 		w.Header().Set("Allow", "GET, HEAD, POST")
@@ -672,20 +697,72 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.handleLogoutWithRedirect(w, r, "/login")
+}
+
+func (s *Server) handleLogoutWithRedirect(w http.ResponseWriter, r *http.Request, redirectTarget string) {
 	token := s.getSessionToken(r)
 	if token != "" {
 		s.destroySession(token)
-		s.clearSessionCookie(w, r)
 		logger.Log("[WebUI] 🔒 Sesión cerrada correctamente")
 	}
+	s.clearSessionCookie(w, r)
 	if isJSONRequest(r) {
 		jsonResponse(w, http.StatusOK, map[string]interface{}{
 			"status":   "ok",
-			"redirect": "/login",
+			"redirect": redirectTarget,
 		})
 		return
 	}
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	http.Redirect(w, r, redirectTarget, http.StatusSeeOther)
+}
+
+func newStaticHandler(urlPrefix string) http.Handler {
+	subFS, err := fs.Sub(staticFiles, "static")
+	if err != nil {
+		return http.NotFoundHandler()
+	}
+	fileServer := http.StripPrefix(urlPrefix, http.FileServer(http.FS(subFS)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		fileServer.ServeHTTP(w, r)
+	})
+}
+
+// BrowserAuth expone la validación de cookie y el login/logout del Dashboard para
+// que el explorador web integrado en el servidor WebDAV comparta la misma sesión.
+func (s *Server) BrowserAuth() *webdav.BrowserAuth {
+	if s == nil {
+		return nil
+	}
+	return &webdav.BrowserAuth{
+		ValidateCookie: func(r *http.Request) bool {
+			return s.validateSession(s.getSessionToken(r))
+		},
+		HandleLogin: func(w http.ResponseWriter, r *http.Request) {
+			setPanelSecurityHeaders(w)
+			if r.Method == http.MethodPost && strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				http.Error(w, "Forbidden (cross-site request)", http.StatusForbidden)
+				return
+			}
+			s.handleLoginWithAction(w, r, "/__login")
+		},
+		HandleLogout: func(w http.ResponseWriter, r *http.Request) {
+			setPanelSecurityHeaders(w)
+			if r.Method == http.MethodPost && (!validateSameOrigin(r) || strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site")) {
+				http.Error(w, "Forbidden (CSRF)", http.StatusForbidden)
+				return
+			}
+			s.handleLogoutWithRedirect(w, r, "/__login")
+		},
+		HandleStatic: newStaticHandler("/__static/"),
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -694,12 +771,59 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleFavicon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/svg+xml")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "public, max-age=604800")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#2563eb"/><path d="M25 58h50a15 15 0 0 0 0-30 22 22 0 0 0-42-5 18 18 0 0 0-8 35z" fill="white"/></svg>`))
 }
 
+// UpdateChecker returns the background GitHub release checker bound to the WebUI server.
+func (s *Server) UpdateChecker() *updater.Checker {
+	return s.updateChecker
+}
+
+// SetUpdateChecker replaces the release checker (useful for tests).
+func (s *Server) SetUpdateChecker(u *updater.Checker) {
+	if u != nil {
+		s.updateChecker = u
+	}
+}
+
+func (s *Server) shouldNotifySessionForRelease(r *http.Request, latestVer string) bool {
+	if latestVer == "" {
+		return false
+	}
+	if !s.authCfg.IsEnabled() {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return false
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	sess, ok := s.sessions[cookie.Value]
+	if !ok || time.Now().After(sess.ExpiresAt) {
+		return false
+	}
+	if sess.NotifiedRelease == latestVer {
+		return false
+	}
+	sess.NotifiedRelease = latestVer
+	return true
+}
+
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
-	jsonResponse(w, http.StatusOK, map[string]interface{}{"version": config.Version})
+	resp := map[string]interface{}{"version": config.Version}
+	if s.updateChecker != nil {
+		st := s.updateChecker.Status()
+		resp["latest_version"] = st.LatestVersion
+		resp["update_available"] = st.UpdateAvailable
+		resp["release_url"] = st.ReleaseURL
+	}
+	jsonResponse(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -708,12 +832,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.IsRunning() {
 		status = "running"
 	}
-	jsonResponse(w, http.StatusOK, map[string]interface{}{
+	resp := map[string]interface{}{
 		"status":           status,
 		"phone":            logger.Mask(cfg.Phone),
 		"auth_enabled":     s.authCfg.IsEnabled(),
 		"webdav_host_port": webDAVHostPort(),
-	})
+		"version":          config.Version,
+	}
+	if s.updateChecker != nil {
+		st := s.updateChecker.Status()
+		resp["latest_version"] = st.LatestVersion
+		resp["update_available"] = st.UpdateAvailable
+		resp["release_url"] = st.ReleaseURL
+		resp["notify_update_session"] = st.UpdateAvailable && s.shouldNotifySessionForRelease(r, st.LatestVersion)
+	}
+	jsonResponse(w, http.StatusOK, resp)
 }
 
 func webDAVHostPort() string {
@@ -773,7 +906,7 @@ func (s *Server) handleStorageInfo(w http.ResponseWriter, r *http.Request) {
 	if s.client.IsSessionExpired() {
 		jsonResponse(w, http.StatusInternalServerError, map[string]interface{}{
 			"status":  "error",
-			"message": "Sesión expirada: reintentando la recuperación automáticamente. Si persiste, revincula tu cuenta en el panel web",
+			"message": "Sesión expirada (HTTP 401): revincula tu cuenta en el panel web",
 		})
 		return
 	}
@@ -974,6 +1107,16 @@ func (s *Server) handleCompleteLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var inputValidationKey string
+	if parsedInputURL, err := url.Parse(rawCode); err == nil {
+		q := parsedInputURL.Query()
+		if vk := q.Get("validationkey"); vk != "" {
+			inputValidationKey = vk
+		} else if vk := q.Get("validationKey"); vk != "" {
+			inputValidationKey = vk
+		}
+	}
+
 	callbackURL := strings.TrimSpace(rawCode)
 	if !strings.HasPrefix(strings.ToLower(callbackURL), "http") {
 		callback, parseErr := url.Parse(auth.GetOAuthRedirectURI(provider))
@@ -988,7 +1131,7 @@ func (s *Server) handleCompleteLogin(w http.ResponseWriter, r *http.Request) {
 		callbackURL = callback.String()
 	}
 
-	_, primedCookies, sessionErr := auth.NewSAPILoginSessionAt(provider, callbackURL)
+	primedClient, primedCookies, sessionErr := auth.NewSAPILoginSessionAt(provider, callbackURL)
 	if sessionErr != nil {
 		logger.Log("[OAuth] ⚠️ No se pudo preparar la sesión web previa a SAPI: %v", sessionErr)
 	} else {
@@ -1004,12 +1147,13 @@ func (s *Server) handleCompleteLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	existingCfg := config.LoadAccountConfig(phone)
-	devID := existingCfg.DeviceID
+	devID := auth.SanitizeDeviceID(existingCfg.DeviceID)
 	if devID == "" {
 		devID = auth.GenerateDeviceID()
 	}
-	logger.Log("[OAuth] ✔ Tokens obtenidos. Usando autorización OAuth directa para el dispositivo %s (%s)...", logger.Mask(devID), provider)
+	logger.Log("[OAuth] ✔ Tokens obtenidos para el dispositivo %s (%s)...", logger.Mask(devID), provider)
 
+	sapiBase := auth.GetSAPIBaseURL(provider)
 	nowMS := time.Now().UnixMilli()
 
 	cfg := config.AccountConfig{
@@ -1025,12 +1169,62 @@ func (s *Server) handleCompleteLogin(w http.ResponseWriter, r *http.Request) {
 		TelegramChatID:   existingCfg.TelegramChatID,
 	}
 
-	if primedCookies.JSessionID != "" {
+	var sapiRes auth.SAPILoginResult
+	for attempt := 0; attempt < 3; attempt++ {
+		sapiRes = auth.SAPILoginOAuth(primedClient, sapiBase, tokens.AccessToken, tokens.RefreshToken, devID, "PC Windows", nowMS, strconv.Itoa(tokens.ExpiresIn))
+		if sapiRes.StatusCode == http.StatusOK && sapiRes.Error == nil && (sapiRes.ValidationKey != "" || sapiRes.JSessionID != "") {
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * time.Second)
+		}
+	}
+
+	if sapiRes.ValidationKey != "" {
+		cfg.ValidationKey = sapiRes.ValidationKey
+	} else if primedCookies.ValidationKey != "" {
+		cfg.ValidationKey = primedCookies.ValidationKey
+	} else if inputValidationKey != "" {
+		cfg.ValidationKey = inputValidationKey
+	}
+	if sapiRes.JSessionID != "" {
+		cfg.JSessionID = sapiRes.JSessionID
+	} else if primedCookies.JSessionID != "" {
 		cfg.JSessionID = primedCookies.JSessionID
 	}
-	if primedCookies.ValidationKey != "" {
-		cfg.ValidationKey = primedCookies.ValidationKey
+	if sapiRes.LastRefreshDate > 0 {
+		cfg.LastRefreshDate = sapiRes.LastRefreshDate
 	}
+	if sapiRes.RefreshedOAuth != nil {
+		if sapiRes.RefreshedOAuth.AccessToken != "" {
+			cfg.AccessToken = sapiRes.RefreshedOAuth.AccessToken
+		}
+		if sapiRes.RefreshedOAuth.RefreshToken != "" {
+			cfg.RefreshToken = sapiRes.RefreshedOAuth.RefreshToken
+		}
+	}
+	if sapiRes.StatusCode != http.StatusOK || sapiRes.Error != nil || (cfg.ValidationKey == "" && cfg.JSessionID == "") {
+		logger.Log("[OAuth] ❌ Error inicializando sesión SAPI tras canje en %s (%s): HTTP %d (Server=%q, X-Cache=%q, vk=%v, js=%v, err=%v, body=%q)",
+			logger.Mask(phone), provider, sapiRes.StatusCode, sapiRes.Server, sapiRes.XCache, cfg.ValidationKey != "", cfg.JSessionID != "", sapiRes.Error, sapiRes.BodyPreview)
+
+		s.loginMu.Lock()
+		delete(s.loginState, phone)
+		s.loginMu.Unlock()
+
+		if s.client == nil || !s.client.HasCredentials() {
+			s.SetRunning(false)
+		}
+
+		msg := fmt.Sprintf("SAPI rechazó el inicio de sesión en %s (HTTP %d). Comprueba los logs y vuelve a iniciar la vinculación.", provider, sapiRes.StatusCode)
+		if sapiRes.StatusCode == 0 && sapiRes.Error != nil {
+			msg = fmt.Sprintf("No se pudo conectar con SAPI en %s: %v", provider, sapiRes.Error)
+		} else if sapiRes.StatusCode == http.StatusOK && cfg.ValidationKey == "" && cfg.JSessionID == "" {
+			msg = fmt.Sprintf("SAPI respondió HTTP 200 en %s sin credenciales de sesión (validationkey/JSESSIONID).", provider)
+		}
+		jsonResponse(w, http.StatusBadGateway, map[string]interface{}{"status": "error", "message": msg})
+		return
+	}
+	logger.Log("[OAuth] ✔ Sesión SAPI inicializada con éxito (%s).", provider)
 
 	if err := config.SaveAccountConfig(cfg); err != nil {
 		logger.Log("[OAuth] ⚠️ Error guardando credenciales: %v", err)
@@ -1059,6 +1253,10 @@ func (s *Server) handleCompleteLogin(w http.ResponseWriter, r *http.Request) {
 					logger.Log("[Metadata] ⚠️ Error en sincronización inicial: %v", syncErr)
 				} else {
 					logger.Log("[Metadata] ✔ Sincronización inicial completada para %s", logger.Mask(phone))
+					if fs := s.webdavServer.FS(); fs != nil {
+						fs.RecordSyncTime(time.Now())
+						fs.BootstrapEmptyFiles()
+					}
 				}
 			}()
 		}
@@ -1094,6 +1292,17 @@ func (s *Server) handleTestTelegram(w http.ResponseWriter, r *http.Request) {
 		chatID = cfg.TelegramChatID
 	}
 
+	// Si no había archivo en disco (ej. tras desvincular), usar los activos en el notificador / Docker
+	if botToken == "" || chatID == "" {
+		envToken, envChat := s.notifier.Credentials()
+		if botToken == "" {
+			botToken = envToken
+		}
+		if chatID == "" {
+			chatID = envChat
+		}
+	}
+
 	if botToken == "" || chatID == "" {
 		jsonResponse(w, http.StatusBadRequest, map[string]interface{}{
 			"status":  "error",
@@ -1109,8 +1318,7 @@ func (s *Server) handleTestTelegram(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.notifier.UpdateCredentials(botToken, chatID)
-	if err := s.notifier.SendTestAlert(cfg.Provider); err != nil {
+	if err := notifier.SendTestWith(botToken, chatID, cfg.Provider); err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]interface{}{
 			"status":  "error",
 			"message": err.Error(),
@@ -1118,6 +1326,35 @@ func (s *Server) handleTestTelegram(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+// handleTelegramStatus: si Telegram está configurado (token enmascarado), para el panel.
+func (s *Server) handleTelegramStatus(w http.ResponseWriter, r *http.Request) {
+	token, chat := notifier.Default.Credentials()
+	on, lastAt, lastErr := notifier.Default.Status()
+	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "ok", "telegram_configured": on,
+		"telegram_token_masked": logger.Mask(token), "telegram_chat_id": chat, "last_sent": lastAt, "last_error": lastErr})
+}
+
+// saveTelegramWeb guarda Telegram en la configuración del proxy (modo web, sin cuenta
+// por teléfono). Un token vacío o enmascarado conserva el actual.
+func (s *Server) saveTelegramWeb(w http.ResponseWriter, token, chat string) {
+	if cur, _ := notifier.Default.Credentials(); token == "" || strings.Contains(token, "…") || strings.Contains(token, "****") {
+		token = cur
+	}
+	if !config.ValidateBotToken(token) {
+		jsonResponse(w, http.StatusBadRequest, map[string]interface{}{"status": "error", "message": "Formato de Token de Telegram inválido (esperado: 123456:ABC-DEF...)"})
+		return
+	}
+	if !config.ValidateChatID(chat) {
+		jsonResponse(w, http.StatusBadRequest, map[string]interface{}{"status": "error", "message": "Formato de Chat ID inválido (esperado: ID numérico o @canal)"})
+		return
+	}
+	if err := notifier.SaveStored(token, chat); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]interface{}{"status": "error", "message": "No se pudo guardar: " + err.Error()})
+		return
+	}
 	jsonResponse(w, http.StatusOK, map[string]interface{}{"status": "ok"})
 }
 
@@ -1132,6 +1369,10 @@ func (s *Server) handleSaveTelegram(w http.ResponseWriter, r *http.Request) {
 	}
 
 	phone := config.SanitizePhone(body.Phone)
+	if phone == "" && config.WebSessionEnabled() {
+		s.saveTelegramWeb(w, strings.TrimSpace(body.BotToken), strings.TrimSpace(body.ChatID))
+		return
+	}
 	if phone == "" {
 		if activeCfg := s.client.GetConfig(); activeCfg.Phone != "" {
 			phone = activeCfg.Phone

@@ -15,6 +15,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,20 +32,27 @@ import (
 )
 
 var (
-	uploadSem           = make(chan struct{}, 1) // 1 subida simultánea (estricta serie como cliente oficial)
+	uploads             = newUploadGate(1)       // huecos de subida (1 = estricta serie como cliente oficial)
 	downloadSem         = make(chan struct{}, 1) // 1 descarga simultánea (estricta serie como cliente oficial)
 	globalTransferSem   = make(chan struct{}, 1) // Techo conjunto 1:1 para evitar ráfagas hacia SAPI/CloudFront
 	uploadBufferSem     = make(chan struct{}, 1) // Límite de ingestión PUT local alineado a 1
 	folderLocks         sync.Map
 	ErrUploadTooLarge   = errors.New("file exceeds maximum allowed upload size")
 	ErrUploadIncomplete = errors.New("upload incomplete: connection cut or missing bytes")
+	// errStreamUploadFailed: la subida en flujo sin copia local falló; el cliente debe repetirla.
+	errStreamUploadFailed = errors.New("stream upload failed without local copy: retry the request")
 )
+
+// ErrUploadUnsupported: O2 no admite el archivo con el tipo que indica su extensión
+// (MED-1050). Se responde 415 y el cliente no debe reintentarlo.
+var ErrUploadUnsupported = errors.New("O2 Cloud does not support this file type/content (MED-1050)")
 
 // SetTransferLimits fija cuántas descargas y subidas simultáneas admite el proxy.
 // Por defecto es 1 y 1 (como el cliente oficial de escritorio). En modo web las
 // descargas van con URL firmada a CloudFront y la API la llama el navegador, así
 // que se puede abrir más. Debe llamarse al arrancar, antes de servir peticiones.
-func SetTransferLimits(downloads, uploads int) {
+func SetTransferLimits(downloads, maxUploads int) {
+	uploads := maxUploads
 	if downloads < 1 {
 		downloads = 1
 	}
@@ -51,20 +60,85 @@ func SetTransferLimits(downloads, uploads int) {
 		uploads = 1
 	}
 	downloadSem = make(chan struct{}, downloads)
-	uploadSem = make(chan struct{}, uploads)
+	uploadGateSet(uploads)
 	uploadBufferSem = make(chan struct{}, uploads)
 	// El tope conjunto ya no frena a unas con otras: una subida masiva no debe
-	// bloquear las lecturas.
+	// impedir la reproducción.
 	globalTransferSem = make(chan struct{}, downloads+uploads)
 }
 
+// rejectUnsupported marca la subida para responder 415: O2 no admite el archivo con
+// el tipo que indica su extensión y reintentarlo no lo arreglará.
+func (w *WebDAVFileWriter) rejectUnsupported() error {
+	if w.guard != nil {
+		w.guard.unsupported.Store(true)
+	}
+	logger.Log("[WebDAV] ❌ O2 Cloud no admite '%s': su contenido no corresponde a la extensión (MED-1050). No se reintenta.", w.name)
+	return ErrUploadUnsupported
+}
+
 type uploadGuardKey struct{}
+
+// moveGuardKey / moveGuard: un MOVE que O2 no pudo completar por algo pasajero (un
+// destino que aún no se sirve, un fallo al subir) responde 503 + Retry-After con el
+// motivo, en vez del 403 de x/net/webdav, que los clientes toman por «sin permiso».
+type moveGuardKey struct{}
+
+type moveGuard struct {
+	retryLater atomic.Bool
+	reason     atomic.Value // string
+}
+
+func (g *moveGuard) setRetryLater(reason string) {
+	if g == nil {
+		return
+	}
+	g.reason.Store(reason)
+	g.retryLater.Store(true)
+}
+
+func moveRetryLater(ctx context.Context, reason string) {
+	g, _ := ctx.Value(moveGuardKey{}).(*moveGuard)
+	g.setRetryLater(reason)
+}
 
 type uploadGuard struct {
 	expected int64 // Content-Length anunciado (-1 si no se sabe)
 	broken   atomic.Bool
 	tooLarge atomic.Bool
+	// streamFailed: la subida en flujo falló sin copia local para reintentar
+	// (WEBDAV_UPLOAD_SPOOL=false); el PUT responde 503 para que el cliente la repita.
+	streamFailed atomic.Bool
+	// bulk: subida masiva (cabecera X-Upload-Priority: bulk); cede los huecos a las
+	// subidas normales.
+	bulk bool
+	// unsupported: O2 rechazó el archivo por su contenido (MED-1050) → 415.
+	unsupported atomic.Bool
+	// retryLater: el cuerpo llegó entero pero O2 no aceptó la subida (sesión,
+	// validación MED-1017, corte de red, cortafuegos…). x/net/webdav lo convierte en
+	// 405, que Hyper Backup muestra como «No permission»; se responde 503 +
+	// Retry-After para que el cliente lo reintente (issues #60 y MED-1017).
+	retryLater atomic.Bool
+	reason     atomic.Value // string: por qué O2 no aceptó la subida (va en el cuerpo del 503)
 }
+
+// setRetryLater marca la subida para responder 503 y guarda el motivo, sin datos de
+// sesión, para que el cliente vea qué pasó en vez de «Method Not Allowed».
+func (g *uploadGuard) setRetryLater(err error) {
+	if g == nil {
+		return
+	}
+	if err != nil {
+		msg := validationKeyRe.ReplaceAllString(err.Error(), "${1}X")
+		if len(msg) > 300 {
+			msg = msg[:300] + "…"
+		}
+		g.reason.Store(msg)
+	}
+	g.retryLater.Store(true)
+}
+
+var validationKeyRe = regexp.MustCompile(`((?:validationkey|JSESSIONID|access_token|token)=)[^&\s;]+`)
 
 type guardedBody struct {
 	rc    io.ReadCloser
@@ -118,6 +192,23 @@ func GetUploadRAMBufferMaxBytes() int {
 		}
 	}
 	return 32 * 1024 * 1024 // 32 MB por defecto (cubre el 99% de bloques de Duplicati y restic en RAM sin tocar disco)
+}
+
+// uploadSpoolEnabled indica si las subidas en flujo guardan además una copia
+// completa en un temporal (RAM o disco) para reintentarlas sin el cliente. Con
+// WEBDAV_UPLOAD_SPOOL=false no se guarda: cada subida ocupa solo el búfer del flujo
+// y, si falla, el PUT responde 503 y el cliente la repite.
+// uploadSpoolEnabled: copia local de cada subida mientras se manda a la nube
+// (WEBDAV_UPLOAD_SPOOL, por defecto true en todos los modos). Con ella, un fallo se
+// reintenta sin el cliente y, en el perfil desktop, un envío cortado continúa desde el
+// disco sobre el mismo ID. Con false no se escribe nada en disco: la subida va en
+// flujo directo y, si falla, el PUT responde 503 para que el cliente la repita
+// (pensado para equipos pequeños; Hyper Backup necesita la copia local).
+func uploadSpoolEnabled() bool {
+	if v := strings.TrimSpace(os.Getenv("WEBDAV_UPLOAD_SPOOL")); v != "" {
+		return strings.EqualFold(v, "true")
+	}
+	return true
 }
 
 func getUploadTempDir() string {
@@ -219,6 +310,16 @@ func isTolerantDelete(rawPath string, err error) bool {
 	return false
 }
 
+// waitFolderLock espera a que termine la operación en curso sobre cleanPath, si la
+// hay (p. ej. su creación), sin quedarse con el bloqueo.
+func waitFolderLock(cleanPath string) {
+	if val, ok := folderLocks.Load(cleanPath); ok {
+		mu := val.(*sync.Mutex)
+		mu.Lock()
+		mu.Unlock() //nolint:staticcheck // solo se espera a que se libere
+	}
+}
+
 func acquireFolderLock(cleanPath string) func() {
 	val, _ := folderLocks.LoadOrStore(cleanPath, &sync.Mutex{})
 	mu := val.(*sync.Mutex)
@@ -290,6 +391,7 @@ type MovistarFS struct {
 	client            *sapi.Client
 	metaStore         *cache.MetadataStore
 	uploadCache       map[string]*MemoryFile
+	lastCacheSweep    time.Time // última limpieza de uploadCache (trimSmallFileCacheLocked)
 	createdFolders    map[string]*CreatedFolder
 	deletedTombstones map[string]time.Time
 	folderCache       map[int64]*cachedFolders
@@ -313,6 +415,10 @@ type MovistarFS struct {
 
 	emptyFileManager *EmptyFileManager
 
+	galleryMu       sync.RWMutex
+	galleryCache    *galleryIndex
+	galleryConflict atomic.Bool
+
 	removeErrMu   sync.Mutex
 	lastRemoveErr error
 }
@@ -333,43 +439,50 @@ func (mfs *MovistarFS) LastRemoveErr() error {
 
 type cachedFolders struct {
 	folders []sapi.FolderItem
+	byExact map[string]sapi.FolderItem
 	byLower map[string]sapi.FolderItem
 	time    time.Time
 }
 
 func newCachedFolders(folders []sapi.FolderItem) *cachedFolders {
+	byExact := make(map[string]sapi.FolderItem, len(folders))
 	byLower := make(map[string]sapi.FolderItem, len(folders))
 	for _, f := range folders {
-		byLower[strings.ToLower(f.Name)] = f
+		byExact[f.Name] = f
+		if _, ok := byLower[strings.ToLower(f.Name)]; !ok {
+			byLower[strings.ToLower(f.Name)] = f
+		}
 	}
 	return &cachedFolders{
 		folders: folders,
+		byExact: byExact,
 		byLower: byLower,
 		time:    time.Now(),
 	}
 }
 
-func (cf *cachedFolders) find(name string) (*sapi.FolderItem, bool) {
-	lower := strings.ToLower(name)
-	if item, ok := cf.byLower[lower]; ok {
-		itemCopy := item
-		return &itemCopy, true
+func (cf *cachedFolders) find(name string, fold bool) (*sapi.FolderItem, bool) {
+	get := func(n string) (*sapi.FolderItem, bool) {
+		if item, ok := cf.byExact[n]; ok {
+			itemCopy := item
+			return &itemCopy, true
+		}
+		if fold {
+			if item, ok := cf.byLower[strings.ToLower(n)]; ok {
+				itemCopy := item
+				return &itemCopy, true
+			}
+		}
+		return nil, false
+	}
+	if item, ok := get(name); ok {
+		return item, true
 	}
 	// Tolerancia Synology HyperBackup .hbk
-	if strings.HasSuffix(lower, ".hbk") && len(lower) > 4 {
-		base := lower[:len(lower)-4]
-		if item, ok := cf.byLower[base]; ok {
-			itemCopy := item
-			return &itemCopy, true
-		}
-	} else {
-		hbk := lower + ".hbk"
-		if item, ok := cf.byLower[hbk]; ok {
-			itemCopy := item
-			return &itemCopy, true
-		}
+	if strings.HasSuffix(strings.ToLower(name), ".hbk") && len(name) > 4 {
+		return get(name[:len(name)-4])
 	}
-	return nil, false
+	return get(name + ".hbk")
 }
 
 type cachedMedia struct {
@@ -394,16 +507,20 @@ func isMoreRecentMedia(a, b sapi.MediaItem) bool {
 func newCachedMedia(media []sapi.MediaItem) *cachedMedia {
 	byExact := make(map[string]sapi.MediaItem, len(media))
 	byLower := make(map[string]sapi.MediaItem, len(media))
+	// Nombres que solo difieren en mayúsculas son archivos distintos en O2: cada uno
+	// se busca por su nombre exacto. byLower solo sirve de respaldo para quien pide
+	// un nombre con otras mayúsculas (clientes de Windows), y apunta al más reciente.
 	for _, m := range media {
-		lower := strings.ToLower(m.Name)
-		if existing, exists := byLower[lower]; exists {
+		if existing, exists := byExact[m.Name]; exists {
 			logger.Log("[WebDAV] ⚠️ Nombres duplicados en caché para '%s' (IDs: %s y %s). Seleccionando el más reciente.", m.Name, existing.ID, m.ID)
 			if isMoreRecentMedia(m, existing) {
 				byExact[m.Name] = m
-				byLower[lower] = m
 			}
 		} else {
 			byExact[m.Name] = m
+		}
+		lower := strings.ToLower(m.Name)
+		if existing, exists := byLower[lower]; !exists || isMoreRecentMedia(m, existing) {
 			byLower[lower] = m
 		}
 	}
@@ -415,10 +532,13 @@ func newCachedMedia(media []sapi.MediaItem) *cachedMedia {
 	}
 }
 
-func (cm *cachedMedia) find(name string) (*sapi.MediaItem, bool) {
+func (cm *cachedMedia) find(name string, fold bool) (*sapi.MediaItem, bool) {
 	if item, ok := cm.byExact[name]; ok {
 		itemCopy := item
 		return &itemCopy, true
+	}
+	if !fold {
+		return nil, false
 	}
 	if item, ok := cm.byLower[strings.ToLower(name)]; ok {
 		itemCopy := item
@@ -451,15 +571,101 @@ func NewMovistarFS(client *sapi.Client, metaStores ...*cache.MetadataStore) *Mov
 		syncInterval:      config.GetSyncInterval(),
 	}
 	fs.emptyFileManager = NewEmptyFileManager(fs)
+	if client != nil {
+		client.SetMediaRefreshHook(fs.applyMediaRefresh)
+	}
 	if ms != nil {
 		ms.SetTombstoneCleaner(fs.ClearTombstone)
 		ms.SetTombstoneFilter(fs.HasTombstones)
+		ms.SetNameFolding(fs.caseInsensitive)
 		go func() {
 			time.Sleep(2 * time.Second)
 			fs.emptyFileManager.BootstrapLoad()
 		}()
 	}
 	return fs
+}
+
+// applyMediaRefresh guarda lo que devuelve la relectura tras subir (como la app): la
+// URL de descarga firmada, en la caché de subidas recientes y en la base de
+// metadatos. Así la primera descarga no pasa por la URL por defecto, que O2 rechaza
+// con COM-1005. Si el archivo cambió o se borró entretanto, no se toca.
+func (mfs *MovistarFS) applyMediaRefresh(r sapi.MediaRefresh) {
+	if mfs == nil || r.ID == "" || r.URL == "" {
+		return
+	}
+	folderID := int64(-1)
+	if ms := mfs.MetadataStore(); ms != nil {
+		if m, err := ms.GetMediaByID(r.ID); err == nil && m != nil {
+			if r.UploadETag != "" && m.ETag != "" && m.ETag != r.UploadETag {
+				return // el archivo cambió después de esa subida
+			}
+			m.URL = r.URL
+			if r.ETag != "" {
+				m.ETag = r.ETag
+			}
+			logMetaErr("UpsertMedia", ms.UpsertMedia(*m))
+			folderID = m.FolderID
+		}
+	}
+	stored := folderID >= 0
+	mfs.cacheMu.Lock()
+	for _, mem := range mfs.uploadCache {
+		if mem.ID == r.ID {
+			mem.URL = r.URL
+			mem.URLConfirmed = true
+			mem.URLLookupFailedAt = time.Time{}
+			folderID = mem.FolderID
+		}
+	}
+	// los listados en memoria también: sin base de metadatos no hay de dónde recargarla
+	for _, cm := range mfs.mediaCache {
+		for i := range cm.media {
+			if cm.media[i].ID == r.ID {
+				cm.media[i].URL = r.URL
+			}
+		}
+		for k, m := range cm.byExact {
+			if m.ID == r.ID {
+				m.URL = r.URL
+				cm.byExact[k] = m
+			}
+		}
+		for k, m := range cm.byLower {
+			if m.ID == r.ID {
+				m.URL = r.URL
+				cm.byLower[k] = m
+			}
+		}
+	}
+	mfs.cacheMu.Unlock()
+	if stored {
+		if folderID == 0 {
+			mfs.updateGalleryCacheURL(r.ID, r.URL, r.ETag)
+		} else {
+			mfs.InvalidateCache(folderID) // se recarga desde la base, ya con la URL
+		}
+	}
+}
+
+// cachedDownloadURL: la URL de descarga que el proxy conoce para un ID (base de
+// metadatos o listados en memoria).
+func (mfs *MovistarFS) cachedDownloadURL(id string) string {
+	if ms := mfs.MetadataStore(); ms != nil {
+		if m, err := ms.GetMediaByID(id); err == nil && m != nil {
+			return m.URL
+		}
+	}
+	mfs.cacheMu.RLock()
+	defer mfs.cacheMu.RUnlock()
+	for _, cm := range mfs.mediaCache {
+		for _, m := range cm.media {
+			if m.ID == id && m.URL != "" {
+				return m.URL
+			}
+		}
+	}
+	return ""
 }
 
 func logMetaErr(op string, err error) {
@@ -488,6 +694,7 @@ func (mfs *MovistarFS) SetMetadataStore(ms *cache.MetadataStore) {
 	if ms != nil {
 		ms.SetTombstoneCleaner(mfs.ClearTombstone)
 		ms.SetTombstoneFilter(mfs.HasTombstones)
+		ms.SetNameFolding(mfs.caseInsensitive)
 		if mfs.emptyFileManager != nil {
 			go func() {
 				time.Sleep(2 * time.Second)
@@ -495,6 +702,30 @@ func (mfs *MovistarFS) SetMetadataStore(ms *cache.MetadataStore) {
 			}()
 		}
 	}
+}
+
+// realEmptyFiles: los archivos de 0 bytes se suben de verdad a la nube
+// (config.RealEmptyFiles), salvo en el modo web, que no usa la subida de la app.
+func (mfs *MovistarFS) realEmptyFiles() bool {
+	return config.RealEmptyFiles() && mfs != nil && mfs.client != nil && !mfs.client.WebMode()
+}
+
+// BootstrapEmptyFiles carga desde la nube el manifiesto de archivos vacíos emulados hacia SQLite.
+func (mfs *MovistarFS) BootstrapEmptyFiles() {
+	if mfs == nil || mfs.emptyFileManager == nil {
+		return
+	}
+	mfs.emptyFileManager.BootstrapLoad()
+}
+
+// BootstrapEmptyFilesIfPending carga los vacíos solo si en este arranque aún no se pudo
+// (p. ej. la sincronización inicial falló y no había metadatos). Para la sincronización
+// periódica: una vez cargados no vuelve a descargar el manifiesto.
+func (mfs *MovistarFS) BootstrapEmptyFilesIfPending() {
+	if mfs == nil || mfs.emptyFileManager == nil || mfs.emptyFileManager.bootstrapped.Load() {
+		return
+	}
+	mfs.emptyFileManager.BootstrapLoad()
 }
 
 // HasTombstones reports whether there are any active deleted tombstones in memory.
@@ -520,11 +751,84 @@ func (mfs *MovistarFS) ClearTombstone(itemPath string) {
 	}
 	mfs.cacheMu.RUnlock()
 
-	lower := strings.ToLower(path.Clean("/" + itemPath))
+	lower := cacheKey(itemPath)
 	mfs.cacheMu.Lock()
 	delete(mfs.deletedTombstones, lower)
 	mfs.cacheMu.Unlock()
 }
+
+// cacheKey es la clave de las cachés en memoria (subidas recientes, carpetas
+// creadas y marcas de borrado). Distingue mayúsculas: O2 Cloud admite "A.txt" y
+// "a.txt" en la misma carpeta, y con claves en minúsculas una pisaba a la otra.
+func cacheKey(p string) string { return path.Clean("/" + p) }
+
+// foldLookup busca key en m; si no está, una clave que solo difiera en mayúsculas.
+// Devuelve la clave encontrada ("" si ninguna).
+func foldLookup[T any](m map[string]T, key string) (string, T, bool) {
+	if v, ok := m[key]; ok {
+		return key, v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, key) {
+			return k, v, true
+		}
+	}
+	var zero T
+	return "", zero, false
+}
+
+// pickByName elige, de n candidatos, el que se llama exactamente want; si no hay
+// ninguno, el primero que coincide sin distinguir mayúsculas (y, con hbk, la
+// tolerancia de Hyper Backup al sufijo .hbk). -1 si ninguno.
+func pickByName(n int, nameAt func(int) string, want string, hbk, fold bool) int {
+	for i := 0; i < n; i++ {
+		if nameAt(i) == want {
+			return i
+		}
+	}
+	same := func(a, b string) bool {
+		if fold {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	for i := 0; i < n; i++ {
+		got := nameAt(i)
+		if same(got, want) {
+			return i
+		}
+		if hbk && strings.HasSuffix(strings.ToLower(want), ".hbk") && same(got, want[:len(want)-4]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// recentUpload busca un archivo recién subido en la caché de subidas (con cacheMu
+// tomado): por su ruta exacta y, con WEBDAV_CASE_INSENSITIVE, también con otras
+// mayúsculas si es el mismo archivo que se resolvió (o no se resolvió ninguno).
+func (mfs *MovistarFS) recentUpload(key string, resolved *sapi.MediaItem) (*MemoryFile, bool) {
+	if mem, ok := mfs.uploadCache[key]; ok {
+		return mem, true
+	}
+	if !mfs.caseInsensitive() {
+		return nil, false
+	}
+	if _, mem, ok := foldLookup(mfs.uploadCache, key); ok && (resolved == nil || resolved.ID == mem.ID) {
+		return mem, true
+	}
+	return nil, false
+}
+
+// caseInsensitiveNames: WEBDAV_CASE_INSENSITIVE=true vuelve al comportamiento
+// anterior (un nombre con otras mayúsculas encuentra el archivo). Por defecto los
+// nombres son exactos, como en O2.
+func (mfs *MovistarFS) caseInsensitive() bool {
+	return config.CaseInsensitiveNames()
+}
+
+// isSameEntryName: el mismo elemento de O2 (nombre idéntico, mayúsculas incluidas).
+func isSameEntryName(a, b string) bool { return a == b }
 
 // SetSyncInterval configures the minimum interval between automatic metadata synchronizations.
 func (mfs *MovistarFS) SetSyncInterval(d time.Duration) {
@@ -559,6 +863,7 @@ func (mfs *MovistarFS) RecordSyncTime(t time.Time) {
 	mfs.syncFailures = 0
 	mfs.nextSyncAllowed = time.Time{}
 	mfs.syncMu.Unlock()
+	mfs.invalidateGalleryCache()
 }
 
 // MaybeTriggerSync launches an asynchronous, non-blocking SyncChanges if time.Since(lastSyncTime) > syncInterval.
@@ -636,7 +941,6 @@ func (mfs *MovistarFS) InvalidateCache(folderID int64) {
 		return
 	}
 	mfs.cacheMu.Lock()
-	defer mfs.cacheMu.Unlock()
 	if folderID != 0 {
 		delete(mfs.folderCache, folderID)
 		delete(mfs.mediaCache, folderID)
@@ -644,6 +948,10 @@ func (mfs *MovistarFS) InvalidateCache(folderID int64) {
 		mfs.folderCache = make(map[int64]*cachedFolders)
 		mfs.mediaCache = make(map[int64]*cachedMedia)
 		mfs.rootFolderIDCache.Store(0)
+	}
+	mfs.cacheMu.Unlock()
+	if folderID == 0 {
+		mfs.invalidateGalleryCache()
 	}
 }
 
@@ -775,7 +1083,7 @@ func (mfs *MovistarFS) mergeCreatedFolders(parentID int64, folders []sapi.Folder
 	now := time.Now()
 	seen := make(map[string]bool, len(folders))
 	for _, f := range folders {
-		seen[strings.ToLower(f.Name)] = true
+		seen[f.Name] = true
 	}
 
 	merged := make([]sapi.FolderItem, len(folders), len(folders)+len(mfs.createdFolders))
@@ -786,9 +1094,9 @@ func (mfs *MovistarFS) mergeCreatedFolders(parentID int64, folders []sapi.Folder
 			delete(mfs.createdFolders, p)
 			continue
 		}
-		if cf.Info.ParentID == parentID && !seen[strings.ToLower(cf.Info.Name)] {
+		if cf.Info.ParentID == parentID && !seen[cf.Info.Name] {
 			merged = append(merged, cf.Info)
-			seen[strings.ToLower(cf.Info.Name)] = true
+			seen[cf.Info.Name] = true
 		}
 	}
 	return merged
@@ -797,19 +1105,21 @@ func (mfs *MovistarFS) mergeCreatedFolders(parentID int64, folders []sapi.Folder
 func (mfs *MovistarFS) findSubfolder(parentID int64, name string) (*sapi.FolderItem, bool, error) {
 	mfs.cacheMu.RLock()
 	now := time.Now()
+	var recent []sapi.FolderItem
 	for _, cf := range mfs.createdFolders {
 		if now.Sub(cf.Time) <= 60*time.Second && cf.Info.ParentID == parentID {
-			if strings.EqualFold(cf.Info.Name, name) || (strings.HasSuffix(strings.ToLower(name), ".hbk") && strings.EqualFold(cf.Info.Name, name[:len(name)-4])) {
-				f := cf.Info
-				mfs.cacheMu.RUnlock()
-				return &f, true, nil
-			}
+			recent = append(recent, cf.Info)
 		}
+	}
+	if i := pickByName(len(recent), func(i int) string { return recent[i].Name }, name, true, mfs.caseInsensitive()); i >= 0 {
+		f := recent[i]
+		mfs.cacheMu.RUnlock()
+		return &f, true, nil
 	}
 
 	cached, ok := mfs.folderCache[parentID]
 	if ok && time.Since(cached.time) < mfs.cacheTTL {
-		item, found := cached.find(name)
+		item, found := cached.find(name, mfs.caseInsensitive())
 		mfs.cacheMu.RUnlock()
 		return item, found, nil
 	}
@@ -824,16 +1134,14 @@ func (mfs *MovistarFS) findSubfolder(parentID int64, name string) (*sapi.FolderI
 	}
 	mfs.cacheMu.RLock()
 	if c, ok := mfs.folderCache[parentID]; ok && c != nil {
-		item, found := c.find(name)
+		item, found := c.find(name, mfs.caseInsensitive())
 		mfs.cacheMu.RUnlock()
 		return item, found, nil
 	}
 	mfs.cacheMu.RUnlock()
 
-	for i := range subs {
-		if strings.EqualFold(subs[i].Name, name) || (strings.HasSuffix(strings.ToLower(name), ".hbk") && strings.EqualFold(subs[i].Name, name[:len(name)-4])) {
-			return &subs[i], true, nil
-		}
+	if i := pickByName(len(subs), func(i int) string { return subs[i].Name }, name, true, mfs.caseInsensitive()); i >= 0 {
+		return &subs[i], true, nil
 	}
 	return nil, false, nil
 }
@@ -903,7 +1211,7 @@ func (mfs *MovistarFS) findMedia(folderID int64, name string) (*sapi.MediaItem, 
 	mfs.cacheMu.RLock()
 	cached, ok := mfs.mediaCache[folderID]
 	if ok && time.Since(cached.time) < mfs.cacheTTL {
-		item, found := cached.find(name)
+		item, found := cached.find(name, mfs.caseInsensitive())
 		mfs.cacheMu.RUnlock()
 		return item, found, nil
 	}
@@ -918,15 +1226,22 @@ func (mfs *MovistarFS) findMedia(folderID int64, name string) (*sapi.MediaItem, 
 	}
 	mfs.cacheMu.RLock()
 	if c, ok := mfs.mediaCache[folderID]; ok && c != nil {
-		item, found := c.find(name)
+		item, found := c.find(name, mfs.caseInsensitive())
 		mfs.cacheMu.RUnlock()
 		return item, found, nil
 	}
 	mfs.cacheMu.RUnlock()
 
 	for i := range items {
-		if strings.EqualFold(items[i].Name, name) {
+		if items[i].Name == name {
 			return &items[i], true, nil
+		}
+	}
+	if mfs.caseInsensitive() {
+		for i := range items {
+			if strings.EqualFold(items[i].Name, name) {
+				return &items[i], true, nil
+			}
 		}
 	}
 	return nil, false, nil
@@ -984,6 +1299,10 @@ func (mfs *MovistarFS) getRootFolderID() (int64, error) {
 		return 0, errors.New("sapi client is nil")
 	}
 
+	if !mfs.client.HasCredentials() {
+		return 0, errors.New("sesión SAPI no autorizada: vincula la cuenta en el panel web")
+	}
+
 	rootID, err := mfs.client.GetRootFolderID()
 	if err != nil {
 		return 0, err
@@ -1033,14 +1352,14 @@ func (mfs *MovistarFS) ensureFolderChain(dirPath string) (*sapi.FolderItem, erro
 		if found == nil {
 			subs, err := mfs.getSubfolders(currentID)
 			if err == nil {
-				for _, s := range subs {
-					if strings.EqualFold(s.Name, part) {
+				if i := pickByName(len(subs), func(i int) string { return subs[i].Name }, part, false, mfs.caseInsensitive()); i >= 0 {
+					s := subs[i]
+					{
 						item := s
 						found = &item
 						if ms != nil {
 							_ = ms.UpsertFolder(item)
 						}
-						break
 					}
 				}
 			}
@@ -1082,8 +1401,43 @@ func (mfs *MovistarFS) localMetadataReady() bool {
 // opcional. Con allowSAPI=false, lo que no está en SQLite se da por inexistente sin
 // llamar a la API (ver OpenFile: la comprobación previa a cada subida).
 func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderInfo *sapi.FolderItem, mediaInfo *sapi.MediaItem, isFolder bool, err error) {
+	folderInfo, mediaInfo, isFolder, err = mfs.resolvePathExact(rawPath, allowSAPI)
+	if !errors.Is(err, os.ErrNotExist) || !mfs.caseInsensitive() {
+		return
+	}
+	// Nada con ese nombre exacto ni en la base ni en O2: un archivo o una carpeta
+	// recién creados que solo difieren en mayúsculas (clientes de Windows que piden
+	// el mismo con otras). La marca de borrado manda también aquí.
+	key := cacheKey(rawPath)
+	mfs.cacheMu.RLock()
+	defer mfs.cacheMu.RUnlock()
+	tomb := func(k string) bool {
+		exp, ok := mfs.deletedTombstones[k]
+		return ok && time.Now().Before(exp)
+	}
+	if tomb(key) {
+		return
+	}
+	if k, cf, ok := foldLookup(mfs.createdFolders, key); ok && !tomb(k) && time.Since(cf.Time) < 60*time.Second {
+		info := cf.Info
+		return &info, nil, true, nil
+	}
+	if k, mem, ok := foldLookup(mfs.uploadCache, key); ok && !tomb(k) {
+		return nil, &sapi.MediaItem{
+			ID:               mem.ID,
+			Name:             mem.Name,
+			Size:             mem.Size,
+			URL:              mem.URL,
+			FolderID:         mem.FolderID,
+			ModificationDate: sapi.FlexDate(mem.ModTime.UTC().Format("20060102T150405Z")),
+		}, false, nil
+	}
+	return
+}
+
+func (mfs *MovistarFS) resolvePathExact(rawPath string, allowSAPI bool) (folderInfo *sapi.FolderItem, mediaInfo *sapi.MediaItem, isFolder bool, err error) {
 	cleanPath := path.Clean("/" + rawPath)
-	lowerPath := strings.ToLower(cleanPath)
+	pathKey := cacheKey(cleanPath)
 
 	rootID, err := mfs.getRootFolderID()
 	if err != nil {
@@ -1120,21 +1474,25 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 
 	// Check in-memory caches and active tombstones
 	mfs.cacheMu.RLock()
+	// Las cachés van por nombre exacto (O2 distingue mayúsculas); la búsqueda con
+	// otras mayúsculas se hace al final, en resolvePathOpts, si nada coincide exacto.
+	cf, cfOK := mfs.createdFolders[pathKey]
+	mem, upOK := mfs.uploadCache[pathKey]
 	var isTomb bool
-	if exp, ok := mfs.deletedTombstones[lowerPath]; ok && time.Now().Before(exp) {
+	if exp, ok := mfs.deletedTombstones[pathKey]; ok && time.Now().Before(exp) {
 		isTomb = true
 	}
 
 	// 1. Check createdFolders con verificación de TTL (60s)
 	var createdF *sapi.FolderItem
-	if cf, ok := mfs.createdFolders[lowerPath]; ok && time.Since(cf.Time) < 60*time.Second {
+	if cfOK && time.Since(cf.Time) < 60*time.Second {
 		info := cf.Info
 		createdF = &info
 	}
 
 	// 2. Check uploadCache
 	var uploadMi *sapi.MediaItem
-	if mem, ok := mfs.uploadCache[lowerPath]; ok {
+	if upOK {
 		uploadMi = &sapi.MediaItem{
 			ID:               mem.ID,
 			Name:             mem.Name,
@@ -1175,7 +1533,7 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 				currentFolder = f
 				if isLast {
 					// When item exists in SQLite metaStore, clear any tombstone! SQLite is authoritative.
-					mfs.ClearTombstone(lowerPath)
+					mfs.ClearTombstone(pathKey)
 					return currentFolder, nil, true, nil
 				}
 				continue
@@ -1186,11 +1544,11 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 				m, mErr := ms.GetMediaByFolderAndName(currentID, part)
 				if mErr == nil && m != nil {
 					// When item exists in SQLite metaStore, clear any tombstone! SQLite is authoritative.
-					mfs.ClearTombstone(lowerPath)
+					mfs.ClearTombstone(pathKey)
 					return nil, m, false, nil
 				}
 				if vf, vfErr := ms.GetVirtualEmptyFile(currentID, part); vfErr == nil && vf != nil {
-					mfs.ClearTombstone(lowerPath)
+					mfs.ClearTombstone(pathKey)
 					vMedia := &sapi.MediaItem{
 						ID:               fmt.Sprintf("virtual:%d:%s", currentID, vf.Name),
 						Name:             vf.Name,
@@ -1206,14 +1564,15 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 			mfs.cacheMu.RLock()
 			var foundCreated *sapi.FolderItem
 			now := time.Now()
+			var recent []sapi.FolderItem
 			for _, cf := range mfs.createdFolders {
 				if now.Sub(cf.Time) <= 60*time.Second && cf.Info.ParentID == currentID {
-					if strings.EqualFold(cf.Info.Name, part) || (strings.HasSuffix(strings.ToLower(part), ".hbk") && strings.EqualFold(cf.Info.Name, part[:len(part)-4])) {
-						item := cf.Info
-						foundCreated = &item
-						break
-					}
+					recent = append(recent, cf.Info)
 				}
+			}
+			if i := pickByName(len(recent), func(i int) string { return recent[i].Name }, part, true, mfs.caseInsensitive()); i >= 0 {
+				item := recent[i]
+				foundCreated = &item
 			}
 			mfs.cacheMu.RUnlock()
 
@@ -1246,7 +1605,7 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 				currentID = f.ID
 				currentFolder = f
 				if isLast {
-					mfs.ClearTombstone(lowerPath)
+					mfs.ClearTombstone(pathKey)
 					return currentFolder, nil, true, nil
 				}
 				continue
@@ -1255,11 +1614,11 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 			if isLast {
 				m, mErr := ms.GetMediaByFolderAndName(currentID, part)
 				if mErr == nil && m != nil {
-					mfs.ClearTombstone(lowerPath)
+					mfs.ClearTombstone(pathKey)
 					return nil, m, false, nil
 				}
 				if vf, vfErr := ms.GetVirtualEmptyFile(currentID, part); vfErr == nil && vf != nil {
-					mfs.ClearTombstone(lowerPath)
+					mfs.ClearTombstone(pathKey)
 					vMedia := &sapi.MediaItem{
 						ID:               fmt.Sprintf("virtual:%d:%s", currentID, vf.Name),
 						Name:             vf.Name,
@@ -1314,21 +1673,29 @@ func (mfs *MovistarFS) resolvePathOpts(rawPath string, allowSAPI bool) (folderIn
 
 func (mfs *MovistarFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
 	cleanPath := path.Clean("/" + name)
-	lowerPath := strings.ToLower(cleanPath)
+	pathKey := cacheKey(cleanPath)
 
 	// Si es una carpeta de sistema o metadatos de SO ($RECYCLE.BIN, .Trashes, etc.), absorber silenciosamente
 	if isOSJunkPath(cleanPath) {
 		logger.Log("[WebDAV] 🧹 Ignorada creación de carpeta del sistema: '%s'", cleanPath)
 		return nil
 	}
+	if mfs.isGalleryPath(cleanPath) {
+		return fs.ErrPermission
+	}
+
+	// Si otra petición está creando ahora la carpeta madre (p. ej. varios MKCOL a la
+	// vez al empezar una carpeta nueva), se espera a que termine en vez de responder
+	// que no existe. Se espera antes de tomar el bloqueo propio para no anidarlos.
+	waitFolderLock(path.Dir(cleanPath))
 
 	unlock := acquireFolderLock(cleanPath)
 	defer unlock()
 
 	// Clear tombstone AND clear any conflicting uploadCache entry if re-creating
 	mfs.cacheMu.Lock()
-	delete(mfs.deletedTombstones, lowerPath)
-	delete(mfs.uploadCache, lowerPath)
+	delete(mfs.deletedTombstones, pathKey)
+	delete(mfs.uploadCache, pathKey)
 	mfs.cacheMu.Unlock()
 
 	parentDir := path.Dir(cleanPath)
@@ -1348,31 +1715,32 @@ func (mfs *MovistarFS) Mkdir(ctx context.Context, name string, perm os.FileMode)
 		return err
 	}
 	for _, s := range subs {
-		if strings.EqualFold(s.Name, folderName) {
-			logger.Log("[WebDAV] ℹ Carpeta '%s' ya existía en Movistar/O2 Cloud (ID: %d). Reutilizando.", folderName, s.ID)
+		// Solo con el nombre exacto: O2 admite carpetas que difieren en mayúsculas.
+		if isSameEntryName(s.Name, folderName) {
+			logger.Log("[WebDAV] ℹ Carpeta '%s' ya existía en Movistar/O2 Cloud (ID: %d). Reutilizando.", logName(cleanPath), s.ID)
 			mfs.cacheMu.Lock()
-			delete(mfs.uploadCache, lowerPath)
-			mfs.createdFolders[lowerPath] = &CreatedFolder{Info: s, Time: time.Now()}
+			delete(mfs.uploadCache, pathKey)
+			mfs.createdFolders[pathKey] = &CreatedFolder{Info: s, Time: time.Now()}
 			mfs.cacheMu.Unlock()
 			return nil
 		}
 	}
 
-	logger.Log("[WebDAV] 📁 Creando carpeta: '%s' en ID %d...", folderName, parentFolder.ID)
+	logger.Log("[WebDAV] 📁 Creando carpeta: '%s' en ID %d...", logName(cleanPath), parentFolder.ID)
 	created, err := mfs.client.CreateFolder(folderName, parentFolder.ID)
 	if err != nil {
 		logger.Log("[WebDAV] ❌ Error creando carpeta '%s': %v", folderName, err)
 		return err
 	}
 
-	logger.Log("[WebDAV] ✔ Carpeta creada: '%s' (ID: %d)", folderName, created.ID)
+	logger.Log("[WebDAV] ✔ Carpeta creada: '%s' (ID: %d)", logName(cleanPath), created.ID)
 	if ms := mfs.MetadataStore(); ms != nil {
 		logMetaErr("UpsertFolder", ms.UpsertFolder(*created))
 		logMetaErr("UpdateFolderModificationDate", ms.UpdateFolderModificationDate(parentFolder.ID, time.Now().UTC().Format("20060102T150405Z")))
 	}
 	mfs.cacheMu.Lock()
-	delete(mfs.uploadCache, lowerPath)
-	mfs.createdFolders[lowerPath] = &CreatedFolder{Info: *created, Time: time.Now()}
+	delete(mfs.uploadCache, pathKey)
+	mfs.createdFolders[pathKey] = &CreatedFolder{Info: *created, Time: time.Now()}
 	mfs.cacheMu.Unlock()
 	mfs.InvalidateCache(parentFolder.ID)
 
@@ -1381,11 +1749,14 @@ func (mfs *MovistarFS) Mkdir(ctx context.Context, name string, perm os.FileMode)
 
 func (mfs *MovistarFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	cleanPath := path.Clean("/" + name)
-	lowerPath := strings.ToLower(cleanPath)
+	pathKey := cacheKey(cleanPath)
 
 	// Absorber escrituras o PROPPATCH sobre archivos de sistema (desktop.ini, .DS_Store, etc.)
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 && isOSJunkPath(cleanPath) {
 		return NewDevNullFileWriter(cleanPath, path.Base(cleanPath)), nil
+	}
+	if mfs.isGalleryPath(cleanPath) {
+		return mfs.galleryOpenFile(ctx, cleanPath, flag, perm)
 	}
 
 	// Manejo de escritura (solo cuando se solicita escritura/creación/truncado explícito;
@@ -1428,12 +1799,18 @@ func (mfs *MovistarFS) OpenFile(ctx context.Context, name string, flag int, perm
 		}
 
 		// Chequear si ya existe un archivo con ese nombre para borrarlo antes y no crear sufijo ' (1)'
+		// Solo se sobrescribe un archivo con el nombre EXACTO: O2 admite "A.txt" y
+		// "a.txt" juntos, y antes subir "a.txt" pisaba "A.txt" (y al revés en cada copia).
 		var existingID string
-		if err == nil && !isF && mediaInfo != nil {
+		if err == nil && !isF && mediaInfo != nil && isSameEntryName(mediaInfo.Name, fileName) {
 			existingID = mediaInfo.ID
 		}
 
 		fw := NewWebDAVFileWriter(mfs, cleanPath, fileName, parentFolder.ID, existingID)
+		fw.ctx = ctx
+		if existingID != "" {
+			fw.existingItem = mediaInfo
+		}
 		fw.modTime = ocMtimeFromContext(ctx)
 		fw.guard, _ = ctx.Value(uploadGuardKey{}).(*uploadGuard)
 		return fw, nil
@@ -1454,6 +1831,33 @@ func (mfs *MovistarFS) OpenFile(ctx context.Context, name string, flag int, perm
 		}), nil
 	}
 
+	// En PROPFIND de solo lectura reutilizamos el snapshot de Readdir; nunca en escrituras/PROPPATCH.
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) == 0 {
+		if pc := propfindCacheFromContext(ctx); pc != nil {
+			if entry, ok := pc.get(cleanPath, mfs.caseInsensitive()); ok {
+				if entry.isFolder {
+					dr := NewWebDAVDirReader(mfs, cleanPath, entry.folderID, entry.modTime)
+					dr.ctx = ctx
+					return dr, nil
+				}
+				if !entry.isRecentUpload && entry.media != nil {
+					if entry.media.Size == 0 || strings.HasPrefix(entry.media.ID, "virtual:") {
+						return NewWebDAVMemoryReader(cleanPath, &MemoryFile{
+							ID:       entry.media.ID,
+							Name:     entry.media.Name,
+							FolderID: entry.media.FolderID,
+							Content:  []byte{},
+							Size:     0,
+							ModTime:  parseTime(entry.media.ModificationDate),
+							CachedAt: time.Now(),
+						}), nil
+					}
+					return NewWebDAVFileReader(mfs, cleanPath, *entry.media), nil
+				}
+			}
+		}
+	}
+
 	folderInfo, mediaInfo, isFolder, err := mfs.resolvePath(cleanPath)
 	if err != nil {
 		return nil, err
@@ -1464,12 +1868,14 @@ func (mfs *MovistarFS) OpenFile(ctx context.Context, name string, flag int, perm
 		if folderInfo != nil && string(folderInfo.ModificationDate) != "" {
 			mt = parseTime(folderInfo.ModificationDate)
 		}
-		return NewWebDAVDirReader(mfs, cleanPath, folderInfo.ID, mt), nil
+		dr := NewWebDAVDirReader(mfs, cleanPath, folderInfo.ID, mt)
+		dr.ctx = ctx
+		return dr, nil
 	}
 
-	// Comprobar memoria primero
+	// Comprobar memoria primero (con otras mayúsculas, solo si es el mismo archivo resuelto)
 	mfs.cacheMu.RLock()
-	if mem, ok := mfs.uploadCache[lowerPath]; ok {
+	if mem, ok := mfs.recentUpload(pathKey, mediaInfo); ok {
 		mfs.cacheMu.RUnlock()
 		if mem.Size == 0 || len(mem.Content) > 0 {
 			return NewWebDAVMemoryReader(cleanPath, mem), nil
@@ -1494,7 +1900,10 @@ func (mfs *MovistarFS) OpenFile(ctx context.Context, name string, flag int, perm
 		// La subida no siempre devuelve URL de descarga y SAPI tarda unos segundos en
 		// indexar el archivo recién subido; esperamos brevemente en ambos modos a que
 		// GetMediaByID devuelva la URL firmada en lugar de caer en /media/content?id=.
-		r.resolveURL = func() string { return mfs.waitForDownloadURL(mem) }
+		r.resolveURL = func() string {
+			mfs.waitUploadSettled(ctx, mem.ID, mem.Name)
+			return mfs.waitForDownloadURL(mem)
+		}
 		return r, nil
 	}
 	mfs.cacheMu.RUnlock()
@@ -1511,7 +1920,51 @@ func (mfs *MovistarFS) OpenFile(ctx context.Context, name string, flag int, perm
 		}), nil
 	}
 
-	return NewWebDAVFileReader(mfs, cleanPath, *mediaInfo), nil
+	// Archivos diminutos (fichas del chunker...) ya leídos alguna vez: desde la base
+	// local, sin pedirlos a la nube (un listado en frío los lee todos).
+	if ms := mfs.MetadataStore(); ms != nil {
+		if b, ok := ms.GetTinyContent(mediaInfo.ID, mediaInfo.ETag, mediaInfo.Size); ok {
+			return NewWebDAVMemoryReader(cleanPath, &MemoryFile{
+				ID:       mediaInfo.ID,
+				Name:     mediaInfo.Name,
+				FolderID: mediaInfo.FolderID,
+				Content:  b,
+				Size:     mediaInfo.Size,
+				ModTime:  parseTime(mediaInfo.ModificationDate),
+				CachedAt: time.Now(),
+			}), nil
+		}
+	}
+	r := NewWebDAVFileReader(mfs, cleanPath, *mediaInfo)
+	if mfs.client != nil && mfs.client.UploadSettling(mediaInfo.ID) {
+		id, name := mediaInfo.ID, mediaInfo.Name
+		r.resolveURL = func() string {
+			if mfs.waitUploadSettled(ctx, id, name) {
+				return mfs.cachedDownloadURL(id)
+			}
+			return ""
+		}
+	}
+	return r, nil
+}
+
+// waitUploadSettled: un archivo recién subido no se puede descargar hasta que O2
+// termina de validarlo (antes, la URL por defecto da COM-1005 y la firmada aún no
+// existe). La descarga espera a que termine la validación y la relectura, sin límite
+// propio: mientras el cliente siga conectado.
+func (mfs *MovistarFS) waitUploadSettled(ctx context.Context, id, name string) bool {
+	if mfs.client == nil || id == "" || !mfs.client.UploadSettling(id) {
+		return false
+	}
+	logger.Log("[WebDAV] ⏳ '%s' aún se está validando en O2: la descarga espera a que termine...", name)
+	start := time.Now()
+	ok := mfs.client.WaitUploadSettled(ctx, id)
+	if ok {
+		logger.Log("[WebDAV] ✔ '%s' validado tras %s: se descarga", name, time.Since(start).Round(time.Second))
+	} else if ctx.Err() != nil {
+		logger.Log("[WebDAV] ⚠️ El cliente dejó de esperar a '%s' (%s en validación)", name, time.Since(start).Round(time.Second))
+	}
+	return ok
 }
 
 // urlLookupErrorBackoff es el tiempo durante el que no se vuelve a consultar la URL de
@@ -1568,7 +2021,7 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 	mfs.setLastRemoveErr(nil)
 	defer func() { mfs.setLastRemoveErr(err) }()
 	cleanPath := path.Clean("/" + name)
-	lowerPath := strings.ToLower(cleanPath)
+	pathKey := cacheKey(cleanPath)
 	if cleanPath == "/" || cleanPath == "." {
 		return fs.ErrPermission
 	}
@@ -1579,6 +2032,9 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 		mfs.getDuplicatiStore().Delete(cleanPath)
 		return nil
 	}
+	if mfs.isGalleryPath(cleanPath) {
+		return mfs.galleryRemoveAll(ctx, cleanPath)
+	}
 
 	// Lock por path: contiende con un MOVE/PUT en curso sobre el mismo fichero.
 	unlock := acquireFolderLock(cleanPath)
@@ -1588,7 +2044,7 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || isControlOrLockFile(cleanPath) {
 			mfs.cacheMu.Lock()
-			delete(mfs.uploadCache, lowerPath)
+			delete(mfs.uploadCache, pathKey)
 			mfs.cacheMu.Unlock()
 			return nil // WebDAV idempotencia / lock file graceful
 		}
@@ -1603,6 +2059,9 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 			var delErr error
 			for attempt := 0; attempt < 3; attempt++ {
 				delErr = mfs.client.DeleteFolder(folderInfo.ID, false)
+				if errors.Is(delErr, sapi.ErrFolderUpdatesLimit) {
+					delErr = mfs.deleteFolderInParts(folderInfo.ID, folderInfo.Name)
+				}
 				if delErr == nil || !errors.Is(delErr, sapi.ErrSessionRefreshTransient) {
 					break
 				}
@@ -1632,9 +2091,9 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 			}
 		}
 		mfs.cacheMu.Lock()
-		delete(mfs.createdFolders, lowerPath)
-		delete(mfs.uploadCache, lowerPath)
-		mfs.deletedTombstones[lowerPath] = time.Now().Add(15 * time.Second)
+		delete(mfs.createdFolders, pathKey)
+		delete(mfs.uploadCache, pathKey)
+		mfs.deletedTombstones[pathKey] = time.Now().Add(15 * time.Second)
 		mfs.cacheMu.Unlock()
 		mfs.InvalidateCache(folderInfo.ParentID)
 		mfs.InvalidateCache(folderInfo.ID)
@@ -1652,8 +2111,8 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 				}
 			}
 			mfs.cacheMu.Lock()
-			delete(mfs.uploadCache, lowerPath)
-			mfs.deletedTombstones[lowerPath] = time.Now().Add(15 * time.Second)
+			delete(mfs.uploadCache, pathKey)
+			mfs.deletedTombstones[pathKey] = time.Now().Add(15 * time.Second)
 			mfs.cacheMu.Unlock()
 			mfs.InvalidateCache(mediaInfo.FolderID)
 			return nil
@@ -1667,7 +2126,7 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 			// desde la subida antes de lanzar la petición de borrado a SAPI.
 			mfs.cacheMu.RLock()
 			var waitTime time.Duration
-			if mem, ok := mfs.uploadCache[lowerPath]; ok && !mem.CachedAt.IsZero() {
+			if mem, ok := mfs.uploadCache[pathKey]; ok && !mem.CachedAt.IsZero() {
 				if elapsed := time.Since(mem.CachedAt); elapsed < 6*time.Second {
 					waitTime = 6*time.Second - elapsed
 				}
@@ -1711,8 +2170,8 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 			logMetaErr("UpdateFolderModificationDate", ms.UpdateFolderModificationDate(mediaInfo.FolderID, time.Now().UTC().Format("20060102T150405Z")))
 		}
 		mfs.cacheMu.Lock()
-		delete(mfs.uploadCache, lowerPath)
-		mfs.deletedTombstones[lowerPath] = time.Now().Add(15 * time.Second)
+		delete(mfs.uploadCache, pathKey)
+		mfs.deletedTombstones[pathKey] = time.Now().Add(15 * time.Second)
 		mfs.cacheMu.Unlock()
 		mfs.InvalidateCache(mediaInfo.FolderID)
 		return nil
@@ -1724,8 +2183,8 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) error {
 	oldClean := path.Clean("/" + oldName)
 	newClean := path.Clean("/" + newName)
-	oldLower := strings.ToLower(oldClean)
-	newLower := strings.ToLower(newClean)
+	oldKey := cacheKey(oldClean)
+	newKey := cacheKey(newClean)
 
 	if oldClean == "/" || oldClean == "." || newClean == "/" || newClean == "." {
 		return fs.ErrPermission
@@ -1741,6 +2200,9 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 	}
 	if isOSJunkPath(oldClean) && !isOSJunkPath(newClean) {
 		return nil
+	}
+	if mfs.isGalleryPath(oldClean) || mfs.isGalleryPath(newClean) {
+		return fs.ErrPermission
 	}
 
 	// Lock por path (dentro de este proceso) para serializar MOVE/PUT/DELETE del
@@ -1775,10 +2237,10 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 		return err
 	}
 
-	logger.Log("[WebDAV] 🔄 Renombrando: '%s' -> '%s'...", oldClean, newClean)
+	logger.Log("[WebDAV] 🔄 Renombrando: '%s' -> '%s'...", logName(oldClean), logName(newClean))
 
 	if isF && oldFolder != nil {
-		err := mfs.client.UpdateFolder(oldFolder.ID, newBaseName, parentFolder.ID)
+		err := mfs.client.UpdateFolderItem(*oldFolder, newBaseName, parentFolder.ID)
 		if err != nil {
 			return err
 		}
@@ -1789,9 +2251,9 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 			logMetaErr("UpdateFolderModificationDate parent", ms.UpdateFolderModificationDate(parentFolder.ID, nowMod))
 		}
 		mfs.cacheMu.Lock()
-		delete(mfs.createdFolders, oldLower)
-		delete(mfs.deletedTombstones, newLower)
-		mfs.deletedTombstones[oldLower] = time.Now().Add(15 * time.Second)
+		delete(mfs.createdFolders, oldKey)
+		delete(mfs.deletedTombstones, newKey)
+		mfs.deletedTombstones[oldKey] = time.Now().Add(15 * time.Second)
 		mfs.cacheMu.Unlock()
 		mfs.InvalidateCache(oldFolder.ParentID)
 		mfs.InvalidateCache(parentFolder.ID)
@@ -1802,7 +2264,7 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 		if strings.HasPrefix(oldMedia.ID, "virtual:") {
 			var destToDelete *sapi.MediaItem
 			_, destMedia, destIsFolder, destErr := mfs.resolvePath(newClean)
-			if destErr == nil && !destIsFolder && destMedia != nil && destMedia.ID != "" {
+			if destErr == nil && !destIsFolder && destMedia != nil && destMedia.ID != "" && isSameEntryName(destMedia.Name, newBaseName) && destMedia.ID != oldMedia.ID {
 				destToDelete = destMedia
 			}
 			if destToDelete != nil {
@@ -1825,10 +2287,10 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 				_ = ms.UpdateFolderModificationDate(parentFolder.ID, nowMod)
 			}
 			mfs.cacheMu.Lock()
-			delete(mfs.uploadCache, oldLower)
-			delete(mfs.deletedTombstones, newLower)
-			mfs.deletedTombstones[oldLower] = time.Now().Add(15 * time.Second)
-			mfs.uploadCache[newLower] = &MemoryFile{
+			delete(mfs.uploadCache, oldKey)
+			delete(mfs.deletedTombstones, newKey)
+			mfs.deletedTombstones[oldKey] = time.Now().Add(15 * time.Second)
+			mfs.uploadCache[newKey] = &MemoryFile{
 				ID:       fmt.Sprintf("virtual:%d:%s", parentFolder.ID, newBaseName),
 				Name:     newBaseName,
 				FolderID: parentFolder.ID,
@@ -1849,7 +2311,10 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 		// Comprobar si el destino ya existe en Movistar Cloud para borrarlo SOLO tras completar el movimiento con éxito
 		var destToDelete *sapi.MediaItem
 		_, destMedia, destIsFolder, destErr := mfs.resolvePath(newClean)
-		if destErr == nil && !destIsFolder && destMedia != nil && destMedia.ID != "" {
+		// Solo es «el destino» un archivo con ese nombre exacto y distinto del que se
+		// mueve: O2 distingue mayúsculas, y en un cambio solo de mayúsculas la búsqueda
+		// sin distinguirlas encontraría el propio origen (y se borraría tras moverlo).
+		if destErr == nil && !destIsFolder && destMedia != nil && destMedia.ID != "" && isSameEntryName(destMedia.Name, newBaseName) && destMedia.ID != oldMedia.ID {
 			destToDelete = destMedia
 		}
 
@@ -1864,7 +2329,7 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 				modTime := oldMedia.ModificationDate.Time()
 				var content []byte
 				mfs.cacheMu.RLock()
-				mem, inCache := mfs.uploadCache[oldLower]
+				mem, inCache := mfs.uploadCache[oldKey]
 				mfs.cacheMu.RUnlock()
 				if inCache {
 					modTime = mem.ModTime
@@ -1905,7 +2370,7 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 					}))
 				}
 			} else {
-				if err := mfs.client.UpdateMedia(oldMedia.ID, oldMedia.Name, newBaseName, parentFolder.ID); err != nil {
+				if err := mfs.client.UpdateMediaItem(*oldMedia, newBaseName, parentFolder.ID); err != nil {
 					return err
 				}
 				// Borrar destino previo sólo tras completar UpdateMedia con éxito
@@ -1926,18 +2391,18 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 			}
 		}
 		mfs.cacheMu.Lock()
-		delete(mfs.deletedTombstones, newLower)
-		mfs.deletedTombstones[oldLower] = time.Now().Add(15 * time.Second)
+		delete(mfs.deletedTombstones, newKey)
+		mfs.deletedTombstones[oldKey] = time.Now().Add(15 * time.Second)
 		if reuploaded != nil {
 			// El archivo nuevo tiene otro ID y SAPI tarda en listarlo: se registra como
 			// una subida recién hecha para que se vea y se lea en seguida.
-			delete(mfs.uploadCache, oldLower)
-			mfs.uploadCache[newLower] = reuploaded
-		} else if mem, ok := mfs.uploadCache[oldLower]; ok {
-			delete(mfs.uploadCache, oldLower)
+			delete(mfs.uploadCache, oldKey)
+			mfs.uploadCache[newKey] = reuploaded
+		} else if mem, ok := mfs.uploadCache[oldKey]; ok {
+			delete(mfs.uploadCache, oldKey)
 			mem.Name = newBaseName
 			mem.FolderID = parentFolder.ID
-			mfs.uploadCache[newLower] = mem
+			mfs.uploadCache[newKey] = mem
 		}
 		mfs.cacheMu.Unlock()
 		mfs.InvalidateCache(oldMedia.FolderID)
@@ -1953,6 +2418,10 @@ func (mfs *MovistarFS) Rename(ctx context.Context, oldName, newName string) erro
 var (
 	reuploadSourceWait = 45 * time.Second
 	reuploadSourcePoll = 2 * time.Second
+	// reuploadValidationWait: lo más que se espera a que O2 valide el destino re-subido
+	// antes de comprobarlo (get-validation-status, como la app). Con archivos de
+	// Hyper Backup se han visto 30-46 s entre la subida y que O2 sirva el destino.
+	reuploadValidationWait = 3 * time.Minute
 )
 
 // waitForDownloadURL consulta por ID la URL de descarga de un archivo recién subido
@@ -2045,12 +2514,13 @@ func (mfs *MovistarFS) moveByReupload(ctx context.Context, oldMedia *sapi.MediaI
 	// el destino entero y se comparará por hash. En la ruta de contenido tenemos los
 	// bytes exactos en memoria, así que se verifica el destino por tamaño (sin forzar
 	// una descarga) y el contenido queda respaldado por la copia en RAM.
-	return mfs.finishReupload(oldMedia, reader, cachedContent, newName, newFolderID, modTime, srcHash, content == nil)
+	return mfs.finishReupload(ctx, oldMedia, reader, cachedContent, newName, newFolderID, modTime, srcHash, content == nil)
 }
 
-func (mfs *MovistarFS) finishReupload(oldMedia *sapi.MediaItem, reader io.ReadSeeker, cachedContent []byte, newName string, newFolderID int64, modTime time.Time, srcHash string, verifyContent bool) (*MemoryFile, error) {
+func (mfs *MovistarFS) finishReupload(ctx context.Context, oldMedia *sapi.MediaItem, reader io.ReadSeeker, cachedContent []byte, newName string, newFolderID int64, modTime time.Time, srcHash string, verifyContent bool) (*MemoryFile, error) {
 	newItem, err := mfs.client.UploadFileToFolder(newName, reader, oldMedia.Size, newFolderID, "", "", modTime)
 	if err != nil {
+		moveRetryLater(ctx, fmt.Sprintf("O2 Cloud no aceptó la copia de '%s' con el nombre nuevo; el original sigue intacto", oldMedia.Name))
 		return nil, fmt.Errorf("moveByReupload upload error: %w", err)
 	}
 
@@ -2066,6 +2536,14 @@ func (mfs *MovistarFS) finishReupload(oldMedia *sapi.MediaItem, reader io.ReadSe
 	// EOF limpio) no es prueba de fallo: se reintenta hasta reuploadSourceWait.
 	confirmedURL := newItem.URL
 	confirmed := false
+	// Primero, como la app tras subir, esperar a que O2 dé el destino por validado: hasta
+	// entonces no lo sirve entero y la comprobación de abajo solo gastaría su plazo.
+	t0 := time.Now()
+	if mfs.client.WaitMediaValidated(ctx, newItem.ID, newFolderID, reuploadValidationWait) {
+		if d := time.Since(t0); d > 5*time.Second {
+			logger.Log("[WebDAV] ⏳ '%s' validado por O2 en %s; se comprueba antes de borrar el original", newName, d.Round(time.Second))
+		}
+	}
 	deadline := time.Now().Add(reuploadSourceWait)
 	for {
 		dst, qErr := mfs.client.GetMediaByID(newItem.ID)
@@ -2127,10 +2605,19 @@ func (mfs *MovistarFS) finishReupload(oldMedia *sapi.MediaItem, reader io.ReadSe
 			// vn != size con EOF limpio: el destino existe pero aún no se sirve entero,
 			// como cualquier subida reciente. No es prueba de fallo: se reintenta.
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("moveByReupload: no se pudo confirmar el destino '%s' a tiempo; no se borra el origen", newName)
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			// El original sigue intacto. Se retira la copia sin confirmar para que el
+			// reintento del cliente no deje dos archivos con el mismo nombre en O2.
+			if dErr := mfs.client.DeleteFile(newItem.ID, newName); dErr != nil {
+				logger.Log("[WebDAV] ⚠️ No se pudo retirar la copia sin confirmar '%s' (ID: %s): %v", newName, newItem.ID, dErr)
+			}
+			moveRetryLater(ctx, fmt.Sprintf("O2 Cloud aún no sirve la copia de '%s' con el nombre nuevo; el original sigue intacto, reinténtalo", oldMedia.Name))
+			return nil, fmt.Errorf("moveByReupload: no se pudo confirmar el destino '%s' a tiempo; se retira la copia y no se borra el origen", newName)
 		}
-		time.Sleep(reuploadSourcePoll)
+		select {
+		case <-ctx.Done():
+		case <-time.After(reuploadSourcePoll):
+		}
 	}
 
 	// Confirmado: ya es seguro borrar el original.
@@ -2168,6 +2655,15 @@ func (mfs *MovistarFS) Stat(ctx context.Context, name string) (os.FileInfo, erro
 			isDir:   false,
 		}, nil
 	}
+	if mfs.isGalleryPath(cleanPath) {
+		return mfs.galleryStat(cleanPath)
+	}
+
+	if pc := propfindCacheFromContext(ctx); pc != nil {
+		if entry, ok := pc.get(cleanPath, mfs.caseInsensitive()); ok && entry.fileInfo != nil {
+			return entry.fileInfo, nil
+		}
+	}
 
 	folderInfo, mediaInfo, isFolder, err := mfs.resolvePath(cleanPath)
 	if err != nil {
@@ -2191,7 +2687,7 @@ func (mfs *MovistarFS) Stat(ctx context.Context, name string) (os.FileInfo, erro
 	}
 
 	mfs.cacheMu.RLock()
-	if mem, ok := mfs.uploadCache[strings.ToLower(cleanPath)]; ok {
+	if mem, ok := mfs.recentUpload(cacheKey(cleanPath), mediaInfo); ok {
 		mfs.cacheMu.RUnlock()
 		return &VirtualFileInfo{
 			name:    mem.Name,
@@ -2255,11 +2751,14 @@ type WebDAVFileWriter struct {
 	name           string
 	parentFolderID int64
 	existingID     string
+	existingItem   *sapi.MediaItem // el archivo que se sobrescribe (para reenviar su fecha de creación)
+	ctx            context.Context // petición del cliente: si se va, la subida a O2 se aborta
 	buf            *bytes.Buffer
 	tmpFile        *os.File
 	size           int64
 	closed         bool
 	semAcquired    bool
+	spoolOnly      bool // el hueco de RAM estaba ocupado: este cuerpo va directo al spool en disco
 	failed         bool
 	modTime        time.Time // fecha pedida por el cliente (X-OC-Mtime); cero = ahora
 	guard          *uploadGuard
@@ -2267,7 +2766,19 @@ type WebDAVFileWriter struct {
 	streamPW       *io.PipeWriter
 	streamDone     chan streamUploadResult
 	streamFailed   bool
+	streamOnly     bool // subida en flujo sin copia local (WEBDAV_UPLOAD_SPOOL=false)
+	slotHeld       bool // ya tiene hueco de subida (tomado al empezar el flujo)
+	globalHeld     bool // ya tiene también el hueco global de transferencias
+	queued         bool // sin hueco libre: se guarda en la cola (RAM y, si no cabe, disco)
+	queueRAM       int64
+	queueDisk      int64
+	queuedMark     *TransferHandle
+	// pending: subida en flujo cortada a medias; el reintento desde disco continúa
+	// sobre ese ID (perfil desktop, como la app oficial) en lugar de crear otro.
+	pending *sapi.UploadInterruptedError
 }
+
+func (w *WebDAVFileWriter) isBulk() bool { return w.guard != nil && w.guard.bulk }
 
 func NewWebDAVFileWriter(mfs *MovistarFS, path, name string, parentFolderID int64, existingID string) *WebDAVFileWriter {
 	return &WebDAVFileWriter{
@@ -2294,6 +2805,44 @@ func (w *WebDAVFileWriter) releasePathLock() {
 	}
 }
 
+// upload sube el contenido: sobrescribe el archivo existente (con su fecha de
+// creación, como la app) o crea uno nuevo.
+func (w *WebDAVFileWriter) upload(body io.Reader, size int64, mimeType string) (*sapi.MediaItem, error) {
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if id := w.sapiExistingID(); id != "" && size == 0 {
+		return w.replaceWithEmpty(ctx, id, body, mimeType)
+	}
+	if id := w.sapiExistingID(); id != "" && w.existingItem != nil && w.existingItem.ID == id {
+		return w.mfs.client.UploadFileReplacingCtx(ctx, *w.existingItem, w.name, body, size, w.parentFolderID, mimeType, w.modTime)
+	}
+	return w.mfs.client.UploadFileToFolderCtx(ctx, w.name, body, size, w.parentFolderID, mimeType, w.sapiExistingID(), w.modTime)
+}
+
+// replaceWithEmpty vacía un archivo que tenía contenido. O2 no admite sobrescribir un
+// archivo con 0 bytes: responde MED-1049 «Wrong byte uploaded» al envío vacío
+// (comprobado el 20/11/2026), aunque sí crea archivos nuevos de 0 bytes. Se sube uno
+// nuevo vacío y, cuando está, se manda el anterior a la papelera, como hace la app al
+// cambiar la extensión de un archivo.
+func (w *WebDAVFileWriter) replaceWithEmpty(ctx context.Context, oldID string, body io.Reader, mimeType string) (*sapi.MediaItem, error) {
+	media, err := w.mfs.client.UploadFileToFolderCtx(ctx, w.name, body, 0, w.parentFolderID, mimeType, "", w.modTime)
+	if err != nil {
+		return nil, err
+	}
+	derr := w.mfs.client.DeleteFile(oldID, w.name)
+	if derr != nil {
+		logger.Log("[WebDAV] ⚠️ '%s' se vació subiendo uno nuevo (ID %s), pero el anterior (ID %s) no se pudo mandar a la papelera: %v", w.name, media.ID, oldID, derr)
+	} else {
+		logger.Log("[WebDAV] 🗑 '%s' vaciado: nuevo de 0 bytes (ID %s); el anterior (ID %s), a la papelera.", w.name, media.ID, oldID)
+	}
+	if ms := w.mfs.MetadataStore(); ms != nil && derr == nil {
+		logMetaErr("DeleteMedia", ms.DeleteMedia(oldID))
+	}
+	return media, nil
+}
+
 // sapiExistingID devuelve el ID real de SAPI que se puede sobrescribir. Los IDs
 // virtual:<folder>:<name> existen solo en SQLite/memoria; enviarlos a SAPI provoca
 // PAPI-0000 / HTTP 405 al convertir un archivo vacío emulado en uno con contenido.
@@ -2304,9 +2853,65 @@ func (w *WebDAVFileWriter) sapiExistingID() string {
 	return w.existingID
 }
 
-func (w *WebDAVFileWriter) startStreamUpload(initialBytes []byte) {
-	if w.guard == nil || w.guard.expected <= 0 || w.streamDone != nil || w.parentFolderID < 0 {
+// streamUploads indica si se sube en flujo directo (por defecto sí; con
+// WEBDAV_STREAM_UPLOAD=false, no): el contenido se reenvía a O2 mientras llega, como
+// la app oficial, y el cliente recibe la respuesta poco después del último byte. Sin
+// flujo, el cuerpo se recibe entero (RAM o spool) y el cliente espera en silencio a
+// que el proxy lo suba: en archivos grandes, más que el tiempo de espera de rclone
+// (5 min). El envío en flujo no retiene el hueco de la API (ver sapi.DoRequest), y
+// nunca se espera turno ni hueco de RAM antes de leer un cuerpo (cola de subidas,
+// Write), así que varias subidas a la vez no se bloquean entre sí.
+func (mfs *MovistarFS) streamUploads() bool { return config.StreamUploads() }
+
+// canStream indica si la subida puede ir en flujo directo: tamaño anunciado,
+// carpeta real y no es un archivo de control.
+// Desde v2.4.4 los archivos de control con contenido también se suben (auto-healing
+// de Control/@writer), así que ya no se excluyen.
+func (w *WebDAVFileWriter) canStream() bool {
+	return w.guard != nil && w.guard.expected > 0 && w.parentFolderID >= 0
+}
+
+func (w *WebDAVFileWriter) maybeExtractGalleryEXIF(header []byte) {
+	if w.parentFolderID != 0 || !w.modTime.IsZero() {
 		return
+	}
+	if len(header) > 0 {
+		if len(header) > exifHeaderReadLimit {
+			header = header[:exifHeaderReadLimit]
+		}
+		if t, ok := extractEXIFDate(header); ok {
+			w.modTime = t
+			logger.Log("[WebDAV] 📅 Fecha EXIF detectada para '%s': %s", w.name, t.UTC().Format("2006-01-02 15:04:05 UTC"))
+			return
+		}
+	}
+	if t, ok := extractDateFromFilename(w.name); ok {
+		w.modTime = t
+		logger.Log("[WebDAV] 📅 Fecha deducida del nombre para '%s': %s", w.name, t.UTC().Format("2006-01-02 15:04:05 UTC"))
+	}
+}
+
+func (w *WebDAVFileWriter) startStreamUpload(initialBytes []byte) {
+	if !w.canStream() || w.streamDone != nil {
+		return
+	}
+	w.maybeExtractGalleryEXIF(initialBytes)
+	if w.tmpFile != nil && !w.slotHeld {
+		// Con copia local, solo en flujo si el turno está libre AHORA: esperarlo
+		// pararía la lectura del cuerpo (el io.Pipe no avanza) y un cliente que
+		// multiplexa subidas puede necesitar que avance para soltar el turno
+		// (interbloqueo). Si está ocupado, el cuerpo va entero al disco y se sube al
+		// cerrar.
+		if !uploads.tryAcquire(w.isBulk()) {
+			return
+		}
+		select {
+		case globalTransferSem <- struct{}{}:
+		default:
+			uploads.release()
+			return
+		}
+		w.slotHeld, w.globalHeld = true, true
 	}
 	w.ensurePathLock()
 	pr, pw := io.Pipe()
@@ -2314,20 +2919,34 @@ func (w *WebDAVFileWriter) startStreamUpload(initialBytes []byte) {
 	w.streamDone = make(chan streamUploadResult, 1)
 	expectedSize := w.guard.expected
 	sizeMB := float64(expectedSize) / (1024 * 1024)
-	logger.Log("[WebDAV] ⬆ Subiendo en flujo directo: '%s' (%.2f MB) a Movistar/O2 Cloud...", w.name, sizeMB)
+	logger.Log("[WebDAV] ⬆ Subiendo en flujo directo: '%s' (%.2f MB) a Movistar/O2 Cloud...", logName(w.path), sizeMB)
 	mimeType := mime.TypeByExtension(filepath.Ext(w.name))
 
 	go func() {
-		uploadSem <- struct{}{}
-		globalTransferSem <- struct{}{}
+		if !w.slotHeld {
+			queued := startUploadMark("queued", w.path, expectedSize)
+			uploads.acquire(w.isBulk())
+			queued.Done()
+		}
+		if !w.globalHeld {
+			globalTransferSem <- struct{}{}
+		}
 		defer func() {
 			<-globalTransferSem
-			<-uploadSem
+			uploads.release()
 		}()
 		body, tr := trackUpload(w.path, expectedSize, pr)
-		media, err := w.mfs.client.UploadFileToFolder(w.name, body, expectedSize, w.parentFolderID, mimeType, w.sapiExistingID(), w.modTime)
+		media, err := w.upload(body, expectedSize, mimeType)
 		tr.Done()
-		_ = pr.Close()
+		if err != nil {
+			// Se registra aquí porque, si la subida a la nube se corta antes de que el
+			// cliente termine de enviar, Close() solo ve el cuerpo incompleto y el
+			// motivo real se perdía. El cliente recibe este error al escribir.
+			logger.Log("[WebDAV] ⚠️ Subida en flujo a la nube interrumpida para '%s' (%.2f MB): %v", w.name, sizeMB, err)
+			_ = pr.CloseWithError(err)
+		} else {
+			_ = pr.Close()
+		}
 		w.streamDone <- streamUploadResult{media: media, err: err}
 	}()
 
@@ -2345,8 +2964,13 @@ func (w *WebDAVFileWriter) abortStream(err error) {
 		w.streamPW = nil
 	}
 	if w.streamDone != nil {
-		<-w.streamDone
+		res := <-w.streamDone
 		w.streamDone = nil
+		w.mfs.client.DiscardInterruptedUpload(res.err, w.name)
+	}
+	if w.pending != nil {
+		w.mfs.client.DiscardInterruptedUpload(w.pending, w.name)
+		w.pending = nil
 	}
 	w.releasePathLock()
 }
@@ -2358,7 +2982,116 @@ func (w *WebDAVFileWriter) releaseBufferSem() {
 	}
 }
 
+// writeQueued guarda en la cola un trozo de una subida que espera hueco: en cuanto
+// hay hueco libre pasa a subirse en flujo; si no, va a RAM mientras quepa en el
+// presupuesto y si no a disco; con ambos llenos espera (el cliente ve velocidad 0).
+func (w *WebDAVFileWriter) writeQueued(p []byte) (int, error) {
+	for {
+		if uploads.tryAcquire(w.isBulk()) {
+			if err := w.promoteToStream(); err != nil {
+				return 0, err
+			}
+			w.size += int64(len(p))
+			if _, err := w.streamPW.Write(p); err != nil {
+				w.streamFailed = true
+				w.guard.streamFailed.Store(true)
+				return 0, err
+			}
+			return len(p), nil
+		}
+		if w.tmpFile == nil && reserveQueueRAM(int64(len(p))) {
+			w.queueRAM += int64(len(p))
+			w.size += int64(len(p))
+			return w.buf.Write(p)
+		}
+		if reserveQueueDisk(int64(len(p))) {
+			if w.tmpFile == nil {
+				if err := w.spoolToDisk(); err != nil {
+					releaseQueueDisk(int64(len(p)))
+					return 0, err
+				}
+			}
+			w.queueDisk += int64(len(p))
+			n, err := w.tmpFile.Write(p)
+			w.size += int64(n)
+			if err != nil {
+				w.failed = true
+			}
+			return n, err
+		}
+		time.Sleep(200 * time.Millisecond) // cola llena: el cliente espera
+	}
+}
+
+// promoteToStream pasa una subida de la cola a subida en flujo al quedar un hueco
+// libre (ya tomado): lo guardado se envía primero y el resto va directo.
+func (w *WebDAVFileWriter) promoteToStream() error {
+	var initial []byte
+	if w.tmpFile == nil && w.buf != nil {
+		initial = append([]byte(nil), w.buf.Bytes()...)
+	}
+	w.buf = nil
+	w.releaseQueueRAM()
+	w.queued = false
+	w.streamOnly = true
+	w.slotHeld = true
+	if w.queuedMark != nil {
+		w.queuedMark.Done()
+		w.queuedMark = nil
+	}
+	w.startStreamUpload(initial)
+	if w.tmpFile != nil {
+		_, _ = w.tmpFile.Seek(0, io.SeekStart)
+		if _, err := io.Copy(w.streamPW, w.tmpFile); err != nil {
+			w.streamFailed = true
+			w.guard.streamFailed.Store(true)
+			return err
+		}
+		w.cleanupTemp()
+	}
+	return nil
+}
+
+// spoolToDisk pasa a un temporal en disco lo que la cola tenía en RAM y libera su
+// parte del presupuesto.
+func (w *WebDAVFileWriter) spoolToDisk() error {
+	tmp, err := os.CreateTemp(getUploadTempDir(), "webdav_queue_*")
+	if err != nil {
+		w.failed = true
+		logger.Log("[WebDAV] ❌ No se pudo crear el temporal de la cola en '%s': %v", getUploadTempDir(), err)
+		return err
+	}
+	if w.buf != nil && w.buf.Len() > 0 {
+		if _, err := tmp.Write(w.buf.Bytes()); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+			w.failed = true
+			return err
+		}
+	}
+	w.tmpFile = tmp
+	if w.buf != nil {
+		moved := int64(w.buf.Len())
+		queuedDisk.Add(moved)
+		w.queueDisk += moved
+	}
+	w.buf = nil
+	w.releaseQueueRAM()
+	return nil
+}
+
+func (w *WebDAVFileWriter) releaseQueueRAM() {
+	releaseQueueRAM(w.queueRAM)
+	w.queueRAM = 0
+}
+
+func (w *WebDAVFileWriter) releaseQueueDisk() {
+	releaseQueueDisk(w.queueDisk)
+	w.queueDisk = 0
+}
+
 func (w *WebDAVFileWriter) cleanupTemp() {
+	w.releaseQueueDisk()
 	if w.tmpFile != nil {
 		name := w.tmpFile.Name()
 		_ = w.tmpFile.Close()
@@ -2371,7 +3104,9 @@ func (w *WebDAVFileWriter) Write(p []byte) (n int, err error) {
 	if w.failed {
 		return 0, ErrUploadTooLarge
 	}
-	if !w.semAcquired {
+	// La ingestión simultánea solo se limita a las subidas masivas: las demás nunca
+	// esperan detrás de ellas.
+	if !w.semAcquired && w.isBulk() {
 		uploadBufferSem <- struct{}{}
 		w.semAcquired = true
 	}
@@ -2387,7 +3122,53 @@ func (w *WebDAVFileWriter) Write(p []byte) (n int, err error) {
 	}
 
 	rambufMax := GetUploadRAMBufferMaxBytes()
-	if w.tmpFile == nil && (w.buf.Len()+len(p) > rambufMax || (w.guard != nil && w.guard.expected > int64(rambufMax))) {
+	// Sin copia local, la subida a la nube no se abre hasta tener rambufMax bytes en
+	// memoria (32 MB por defecto): si el cliente tarda en empezar a enviar (p. ej. un
+	// origen lento al abrir el archivo), el servidor de subida no ve una conexión sin
+	// datos y no la corta con 408 al arrancar.
+	overRAM := w.buf != nil && w.buf.Len()+len(p) > rambufMax
+	if !w.streamOnly && !w.queued && w.tmpFile == nil && overRAM && !uploadSpoolEnabled() && w.canStream() {
+		if uploads.tryAcquire(w.isBulk()) {
+			// Hay hueco: lo recibido hasta ahora va al flujo y el resto directo, sin
+			// copia local.
+			var initialBytes []byte
+			if w.buf.Len() > 0 {
+				initialBytes = append([]byte(nil), w.buf.Bytes()...)
+			}
+			w.buf = nil
+			w.releaseQueueRAM()
+			w.streamOnly = true
+			w.slotHeld = true
+			w.startStreamUpload(initialBytes)
+		} else {
+			// Sin hueco libre: se encola. Lo recibido sigue en RAM con la reserva que ya
+			// tiene (cada escritura la reservó al llegar; reservarla otra vez la contaba
+			// dos veces y no se liberaba nunca); lo que llegue después va a RAM o disco
+			// según el presupuesto, o el cliente espera.
+			w.queued = true
+			w.queuedMark = startUploadMark("queued", w.path, w.guard.expected)
+			logger.Log("[WebDAV] ⏳ Sin hueco de subida libre: '%s' queda en cola", w.name)
+		}
+	}
+	if w.queued {
+		return w.writeQueued(p)
+	}
+	if w.streamOnly {
+		w.size += int64(len(p))
+		if w.streamFailed || w.streamPW == nil {
+			w.guard.streamFailed.Store(true)
+			return 0, errStreamUploadFailed
+		}
+		if _, err := w.streamPW.Write(p); err != nil {
+			w.streamFailed = true
+			w.guard.streamFailed.Store(true)
+			return 0, err
+		}
+		return len(p), nil
+	}
+	// Con copia local, o si la subida no puede ir en flujo (sin tamaño anunciado,
+	// archivos de control), lo que no cabe en RAM va a un temporal.
+	if w.tmpFile == nil && !w.queued && (w.spoolOnly || uploadSpoolEnabled() || !w.canStream()) && (w.buf.Len()+len(p) > rambufMax || (w.guard != nil && w.guard.expected > int64(rambufMax))) {
 		tmpDir := getUploadTempDir()
 		tmp, err := os.CreateTemp(tmpDir, "webdav_upload_*")
 		if err != nil {
@@ -2408,6 +3189,7 @@ func (w *WebDAVFileWriter) Write(p []byte) (n int, err error) {
 			}
 		}
 		w.buf = nil
+		w.releaseQueueRAM()
 		w.startStreamUpload(initialBytes)
 	}
 
@@ -2429,6 +3211,26 @@ func (w *WebDAVFileWriter) Write(p []byte) (n int, err error) {
 		}
 		return n, nil
 	}
+	// La RAM de las subidas tiene tope (WEBDAV_QUEUE_RAM_MB, común a todas): si no
+	// cabe, sin copia local se encola (y de ahí a flujo o disco); con copia local,
+	// al temporal en disco.
+	if !reserveQueueRAM(int64(len(p))) {
+		if !uploadSpoolEnabled() && w.canStream() {
+			w.queued = true
+			w.queuedMark = startUploadMark("queued", w.path, w.guard.expected)
+			w.size -= int64(len(p)) // writeQueued lo vuelve a sumar
+			return w.writeQueued(p)
+		}
+		if err := w.spoolToDisk(); err != nil {
+			return 0, err
+		}
+		n, err = w.tmpFile.Write(p)
+		if err != nil {
+			w.failed = true
+		}
+		return n, err
+	}
+	w.queueRAM += int64(len(p))
 	n, err = w.buf.Write(p)
 	if err != nil {
 		w.failed = true
@@ -2450,6 +3252,13 @@ func (w *WebDAVFileWriter) Close() error {
 	w.closed = true
 	defer w.releaseBufferSem()
 	defer w.releasePathLock()
+	defer w.releaseQueueRAM()
+	defer func() {
+		if w.queuedMark != nil {
+			w.queuedMark.Done()
+			w.queuedMark = nil
+		}
+	}()
 
 	if w.failed {
 		w.abortStream(ErrUploadTooLarge)
@@ -2465,7 +3274,7 @@ func (w *WebDAVFileWriter) Close() error {
 		return ErrUploadIncomplete
 	}
 
-	if w.tmpFile == nil && w.buf == nil {
+	if w.tmpFile == nil && w.buf == nil && !w.streamOnly {
 		w.abortStream(errors.New("upload buffer corrupted"))
 		w.cleanupTemp()
 		return errors.New("upload buffer corrupted or closed after failure")
@@ -2475,8 +3284,16 @@ func (w *WebDAVFileWriter) Close() error {
 	// de modo que la subida y la actualización de caché no se crucen con ellos.
 	w.ensurePathLock()
 
-	// Emular archivos de 0 bytes (o en carpetas virtuales heredadas) en SQLite y memoria sin subir a Telefónica SAPI
-	if w.size == 0 || w.parentFolderID < 0 {
+	// La galería virtual no admite archivos de 0 bytes ni emulación local.
+	if w.parentFolderID == 0 && w.size == 0 {
+		w.cleanupTemp()
+		return w.rejectUnsupported()
+	}
+
+	// Se emulan en SQLite y memoria, sin subir a la nube: los archivos en carpetas
+	// virtuales heredadas, los vacíos de bloqueo y control (viven segundos) y, si no se
+	// suben los vacíos de verdad (realEmptyFiles), todos los de 0 bytes.
+	if w.parentFolderID < 0 || (w.size == 0 && (isControlOrLockFile(w.path) || !w.mfs.realEmptyFiles())) {
 		w.cleanupTemp()
 		now := time.Now()
 		modTime := now
@@ -2516,10 +3333,10 @@ func (w *WebDAVFileWriter) Close() error {
 			}
 		}
 
-		lowerPath := strings.ToLower(w.path)
+		pathKey := cacheKey(w.path)
 		w.mfs.cacheMu.Lock()
-		delete(w.mfs.deletedTombstones, lowerPath)
-		w.mfs.uploadCache[lowerPath] = &MemoryFile{
+		delete(w.mfs.deletedTombstones, pathKey)
+		w.mfs.uploadCache[pathKey] = &MemoryFile{
 			ID:       virtualID,
 			Name:     w.name,
 			FolderID: w.parentFolderID,
@@ -2563,24 +3380,54 @@ func (w *WebDAVFileWriter) Close() error {
 			}
 			logger.Log("[WebDAV] ❌ Subida rechazada por Movistar/O2 Cloud (MED-1020 tamaño máximo excedido): '%s'", w.name)
 			return ErrUploadTooLarge
+		} else if errors.Is(res.err, sapi.ErrMediaUnsupported) && !config.UnsupportedAsFile() {
+			w.cleanupTemp()
+			return w.rejectUnsupported()
+		} else if w.streamOnly {
+			// Sin copia local no hay con qué reintentar: que lo repita el cliente.
+			w.guard.streamFailed.Store(true)
+			logger.Log("[WebDAV] ❌ Subida en flujo fallida para '%s' (sin copia local, el cliente la repetirá): %v", w.name, res.err)
+			if res.err == nil {
+				res.err = errStreamUploadFailed
+			}
+			return res.err
 		} else {
+			var ie *sapi.UploadInterruptedError
+			if errors.As(res.err, &ie) && ie.MediaID != "" {
+				w.pending = ie
+			}
 			logger.Log("[WebDAV] ⚠️ Subida en flujo requirió reintento desde disco para '%s': %v", w.name, res.err)
 		}
 	}
 
 	if media == nil {
-		logger.Log("[WebDAV] ⬆ Subiendo: '%s' (%.2f MB) a Movistar/O2 Cloud...", w.name, sizeMB)
+		logger.Log("[WebDAV] ⬆ Subiendo: '%s' (%.2f MB) a Movistar/O2 Cloud...", logName(w.path), sizeMB)
 
-		uploadSem <- struct{}{}
+		if w.queued {
+			logger.Log("[WebDAV] ⏳ '%s' esperando hueco de subida en la cola...", w.name)
+		}
+		uploads.acquire(w.isBulk())
+		w.queuedMark.Done()
+		w.queuedMark = nil
 		globalTransferSem <- struct{}{}
 
 		var reader io.Reader
 		if w.tmpFile != nil {
 			defer w.cleanupTemp()
+			if w.parentFolderID == 0 && w.modTime.IsZero() {
+				hdr := make([]byte, exifHeaderReadLimit)
+				if hn, _ := w.tmpFile.ReadAt(hdr, 0); hn > 0 {
+					w.maybeExtractGalleryEXIF(hdr[:hn])
+				}
+			}
 			_, _ = w.tmpFile.Seek(0, io.SeekStart)
 			reader = w.tmpFile
 		} else {
-			bufBytes := w.buf.Bytes()
+			var bufBytes []byte
+			if w.buf != nil {
+				bufBytes = w.buf.Bytes() // nil: archivo de 0 bytes sin ninguna escritura
+			}
+			w.maybeExtractGalleryEXIF(bufBytes)
 			reader = bytes.NewReader(bufBytes)
 			if w.size <= 256*1024 {
 				cachedContent = bufBytes
@@ -2589,10 +3436,23 @@ func (w *WebDAVFileWriter) Close() error {
 
 		mimeType := mime.TypeByExtension(filepath.Ext(w.name))
 		body, tr := trackUpload(w.path, w.size, reader)
-		media, err = w.mfs.client.UploadFileToFolder(w.name, body, w.size, w.parentFolderID, mimeType, w.sapiExistingID(), w.modTime)
+		if w.pending != nil && w.tmpFile != nil {
+			ctx := w.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			media, err = w.mfs.client.UploadFileContinueCtx(ctx, w.pending.MediaID, w.pending.New, w.name, body, w.size, w.parentFolderID, mimeType, w.modTime)
+		} else {
+			if w.pending != nil {
+				w.mfs.client.DiscardInterruptedUpload(w.pending, w.name)
+			}
+			media, err = w.upload(body, w.size, mimeType)
+		}
+		w.pending = nil
 		tr.Done()
 		<-globalTransferSem
-		<-uploadSem
+		uploads.release()
+		w.releaseQueueRAM()
 		if err != nil {
 			if errors.Is(err, sapi.ErrFileTooLarge) {
 				if w.guard != nil {
@@ -2601,12 +3461,16 @@ func (w *WebDAVFileWriter) Close() error {
 				logger.Log("[WebDAV] ❌ Subida rechazada por Movistar/O2 Cloud (MED-1020 tamaño máximo excedido): '%s'", w.name)
 				return ErrUploadTooLarge
 			}
+			if errors.Is(err, sapi.ErrMediaUnsupported) {
+				return w.rejectUnsupported()
+			}
 			logger.Log("[WebDAV] ❌ Error al subir '%s': %v", w.name, err)
+			w.guard.setRetryLater(err)
 			return err
 		}
 	}
 
-	logger.Log("[WebDAV] ✔ Subida completada: '%s' (%.2f MB, ID: %s)", w.name, sizeMB, media.ID)
+	logger.Log("[WebDAV] ✔ Subida completada: '%s' (%.2f MB, ID: %s)", logName(w.path), sizeMB, media.ID)
 
 	w.mfs.cacheMu.Lock()
 	now := time.Now()
@@ -2614,9 +3478,9 @@ func (w *WebDAVFileWriter) Close() error {
 	if !w.modTime.IsZero() {
 		modTime = w.modTime
 	}
-	lowerPath := strings.ToLower(w.path)
-	delete(w.mfs.deletedTombstones, lowerPath)
-	w.mfs.uploadCache[lowerPath] = &MemoryFile{
+	pathKey := cacheKey(w.path)
+	delete(w.mfs.deletedTombstones, pathKey)
+	w.mfs.uploadCache[pathKey] = &MemoryFile{
 		ID:       media.ID,
 		Name:     w.name,
 		FolderID: w.parentFolderID,
@@ -2651,7 +3515,9 @@ func (w *WebDAVFileWriter) Close() error {
 			w.mfs.emptyFileManager.ScheduleSave()
 		}
 		logMetaErr("UpsertMedia", ms.UpsertMedia(*media))
-		logMetaErr("UpdateFolderModificationDate", ms.UpdateFolderModificationDate(w.parentFolderID, time.Now().UTC().Format("20060102T150405Z")))
+		if w.parentFolderID > 0 {
+			logMetaErr("UpdateFolderModificationDate", ms.UpdateFolderModificationDate(w.parentFolderID, time.Now().UTC().Format("20060102T150405Z")))
+		}
 		if strings.EqualFold(os.Getenv("DEDUPE_ON_OVERWRITE"), "true") && w.parentFolderID > 0 {
 			if dups, err := ms.GetDuplicateMediaInFolder(w.parentFolderID, w.name); err == nil && len(dups) > 1 {
 				for _, oldDup := range dups[1:] {
@@ -2662,7 +3528,21 @@ func (w *WebDAVFileWriter) Close() error {
 			}
 		}
 	}
-	w.mfs.InvalidateCache(w.parentFolderID)
+	if w.parentFolderID == 0 {
+		if w.existingID != "" && media != nil && media.ID != w.existingID {
+			w.mfs.removeFromGalleryCache(w.existingID)
+			if ms := w.mfs.MetadataStore(); ms != nil {
+				_ = ms.DeleteMedia(w.existingID)
+			}
+		}
+		if media != nil {
+			w.mfs.addToGalleryCache(*media)
+		} else {
+			w.mfs.invalidateGalleryCache()
+		}
+	} else {
+		w.mfs.InvalidateCache(w.parentFolderID)
+	}
 
 	return nil
 }
@@ -2734,9 +3614,9 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 		}
 		sizeMB := float64(r.item.Size) / (1024 * 1024)
 		if pos > 0 {
-			logger.Log("[WebDAV] ⬇ Descargando rango [byte %d..] de '%s' (%.2f MB)...", pos, r.item.Name, sizeMB)
+			logger.Log("[WebDAV] ⬇ Descargando rango [byte %d..] de '%s' (%.2f MB)...", pos, logName(r.path), sizeMB)
 		} else {
-			logger.Log("[WebDAV] ⬇ Descargando: '%s' (%.2f MB) desde Movistar Cloud...", r.item.Name, sizeMB)
+			logger.Log("[WebDAV] ⬇ Descargando: '%s' (%.2f MB) desde Movistar Cloud...", logName(r.path), sizeMB)
 		}
 		downloadSem <- struct{}{}
 		globalTransferSem <- struct{}{}
@@ -2773,11 +3653,14 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 			if r.pos == r.item.Size && int64(r.cacheBuf.Len()) == r.item.Size {
 				data := append([]byte(nil), r.cacheBuf.Bytes()...)
 				r.cacheBuf = nil
+				if ms := r.mfs.MetadataStore(); ms != nil && len(data) <= cache.TinyContentMax {
+					ms.PutTinyContent(r.item.ID, r.item.ETag, data)
+				}
 				now := time.Now()
 				r.mfs.cacheMu.Lock()
-				lowerRPath := strings.ToLower(r.path)
-				if _, isTomb := r.mfs.deletedTombstones[lowerRPath]; !isTomb {
-					r.mfs.uploadCache[lowerRPath] = &MemoryFile{
+				readKey := cacheKey(r.path)
+				if _, isTomb := r.mfs.deletedTombstones[readKey]; !isTomb {
+					r.mfs.uploadCache[readKey] = &MemoryFile{
 						ID:       r.item.ID,
 						Name:     r.item.Name,
 						FolderID: r.item.FolderID,
@@ -2788,11 +3671,7 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 						URL:      r.item.URL,
 					}
 				}
-				for pth, mem := range r.mfs.uploadCache {
-					if now.Sub(mem.CachedAt) > 15*time.Minute {
-						delete(r.mfs.uploadCache, pth)
-					}
-				}
+				r.mfs.trimSmallFileCacheLocked(now)
 				r.mfs.cacheMu.Unlock()
 			}
 		}
@@ -2939,6 +3818,73 @@ func (mfs *MovistarFS) extractSeqIDFromSeqMapping(seqItem sapi.MediaItem) int64 
 	return maxSeq
 }
 
+// Hyper Backup guarda la versión de la copia en el nombre de un vacío de
+// Control/@writer, v1.N.-1.0.0.none.none.cinfo, y la misma N en el nombre de
+// Config/version_info.db.N. N no es el número de copias (tras la 4.ª puede ser 5):
+// al terminar una copia sube version_info.db.N, escribe v1.N…cinfo y borra los de N-1.
+var (
+	hbStateCinfoRe  = regexp.MustCompile(`^v1\.(\d+)\.-1\.0\.0\.none\.none\.cinfo$`)
+	hbVersionInfoRe = regexp.MustCompile(`^version_info\.db\.(\d+)$`)
+)
+
+// hbV1Checked: carpetas @writer cuyo v1.1 ya se comprobó contra Config y es correcto
+// (tarea con una sola copia). Evita listar Config en cada PROPFIND de @writer.
+var hbV1Checked sync.Map // folderID → time.Time
+
+// hbStateSeq devuelve N si name es el .cinfo de estado v1.N.-1.0.0.none.none.cinfo.
+func hbStateSeq(name string) (int64, bool) {
+	m := hbStateCinfoRe.FindStringSubmatch(strings.ToLower(name))
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	return n, err == nil && n > 0
+}
+
+// hbVersionFromNames deduce la versión confirmada de los nombres de Config: la N de
+// version_info.db.N. Si hay varias (una copia cortada después de subir la nueva y
+// antes de borrar la anterior), la menor, que es la última confirmada.
+func hbVersionFromNames(names []string) (int64, bool) {
+	var best int64
+	for _, name := range names {
+		m := hbVersionInfoRe.FindStringSubmatch(strings.ToLower(name))
+		if m == nil {
+			continue
+		}
+		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 && (best == 0 || n < best) {
+			best = n
+		}
+	}
+	return best, best > 0
+}
+
+// hyperBackupVersionFromConfig lee de la nube los nombres de <tarea>.hbk/Config para
+// deducir la versión confirmada (hbVersionFromNames).
+func (mfs *MovistarFS) hyperBackupVersionFromConfig(writerDir string) (int64, bool) {
+	if mfs.client == nil {
+		return 0, false
+	}
+	cfg, _, isFolder, err := mfs.resolvePath(path.Join(path.Dir(path.Dir(writerDir)), "Config"))
+	if err != nil || !isFolder || cfg == nil {
+		return 0, false
+	}
+	items, err := mfs.client.ListAllMediaInFolder(cfg.ID)
+	if err != nil {
+		return 0, false
+	}
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.Name)
+	}
+	return hbVersionFromNames(names)
+}
+
+// autoHealHyperBackupWriter repone en Control/@writer los vacíos de estado de Hyper
+// Backup que falten (v1.cformat y el .cinfo de la versión) y corrige el .cinfo v1.1
+// que ponían versiones anteriores del proxy a ciegas. La versión sale, por orden, de
+// seq_mapping, de Config/version_info.db.N o, si no hay nada (tarea nueva), 1. Con un
+// v1.1 equivocado, Hyper Backup responde «The backup data on the cloud is older than
+// the NAS's cache» (ST_CLOUD_NOT_SYNC_OLDER): la nube dice 1 y su caché, N.
 func (mfs *MovistarFS) autoHealHyperBackupWriter(dirPath string, folderID int64, media []sapi.MediaItem, vFiles []cache.VirtualEmptyFileRecord) []cache.VirtualEmptyFileRecord {
 	clean := path.Clean("/" + dirPath)
 	if !strings.HasSuffix(strings.ToLower(clean), "/control/@writer") {
@@ -2950,44 +3896,55 @@ func (mfs *MovistarFS) autoHealHyperBackupWriter(dirPath string, folderID int64,
 	}
 
 	var seqMappingItem *sapi.MediaItem
-	hasCformat := false
-	hasCinfo := false
-
-	for i := range media {
-		lower := strings.ToLower(media[i].Name)
+	var hasCformat, hasCinfo, otherCinfo bool
+	var stateSeqs []int64
+	look := func(name string) {
+		lower := strings.ToLower(name)
 		switch {
-		case lower == "seq_mapping":
-			seqMappingItem = &media[i]
 		case lower == "v1.cformat":
 			hasCformat = true
 		case strings.HasSuffix(lower, ".cinfo"):
 			hasCinfo = true
+			if n, ok := hbStateSeq(lower); ok {
+				stateSeqs = append(stateSeqs, n)
+			} else {
+				otherCinfo = true // fases de una copia en curso
+			}
 		}
 	}
-	for i := range vFiles {
-		lower := strings.ToLower(vFiles[i].Name)
-		if lower == "v1.cformat" {
-			hasCformat = true
-		} else if strings.HasSuffix(lower, ".cinfo") {
-			hasCinfo = true
+	scan := func(vf []cache.VirtualEmptyFileRecord) {
+		hasCformat, hasCinfo, otherCinfo, stateSeqs = false, false, false, nil
+		for i := range media {
+			if strings.ToLower(media[i].Name) == "seq_mapping" {
+				seqMappingItem = &media[i]
+			}
+			look(media[i].Name)
 		}
+		for i := range vf {
+			look(vf[i].Name)
+		}
+		mfs.cacheMu.RLock()
+		for _, mem := range mfs.uploadCache {
+			if mem.FolderID == folderID {
+				look(mem.Name)
+			}
+		}
+		mfs.cacheMu.RUnlock()
+	}
+	// Solo se corrige un v1.1 si es el único .cinfo (ninguna copia en curso): es el
+	// que ponía el proxy cuando no encontraba el de verdad.
+	suspect := func() bool {
+		if otherCinfo || len(stateSeqs) != 1 || stateSeqs[0] != 1 {
+			return false
+		}
+		if t, ok := hbV1Checked.Load(folderID); ok && time.Since(t.(time.Time)) < 30*time.Minute {
+			return false
+		}
+		return true
 	}
 
-	mfs.cacheMu.RLock()
-	for _, mem := range mfs.uploadCache {
-		if mem.FolderID != folderID {
-			continue
-		}
-		lower := strings.ToLower(mem.Name)
-		if lower == "v1.cformat" {
-			hasCformat = true
-		} else if strings.HasSuffix(lower, ".cinfo") {
-			hasCinfo = true
-		}
-	}
-	mfs.cacheMu.RUnlock()
-
-	if seqMappingItem == nil || (hasCformat && hasCinfo) {
+	scan(vFiles)
+	if hasCformat && hasCinfo && !suspect() {
 		return vFiles
 	}
 
@@ -2997,59 +3954,153 @@ func (mfs *MovistarFS) autoHealHyperBackupWriter(dirPath string, folderID int64,
 	// Re-verificar dentro del lock por si otra petición concurrente ya lo reparó
 	if refreshed, err := ms.ListVirtualEmptyFilesInFolder(folderID); err == nil {
 		vFiles = refreshed
-		for i := range vFiles {
-			lower := strings.ToLower(vFiles[i].Name)
-			if lower == "v1.cformat" {
-				hasCformat = true
-			} else if strings.HasSuffix(lower, ".cinfo") {
-				hasCinfo = true
-			}
-		}
-		if hasCformat && hasCinfo {
+		scan(vFiles)
+		if hasCformat && hasCinfo && !suspect() {
 			return vFiles
 		}
 	}
 
-	modTimeStr := string(seqMappingItem.ModificationDate)
+	modTimeStr := ""
+	if seqMappingItem != nil {
+		modTimeStr = string(seqMappingItem.ModificationDate)
+	}
 	if modTimeStr == "" {
 		modTimeStr = time.Now().UTC().Format("20060102T150405Z")
 	}
+	add := func(name string) bool {
+		if err := ms.UpsertVirtualEmptyFile(folderID, name, modTimeStr); err != nil {
+			return false
+		}
+		vFiles = append(vFiles, cache.VirtualEmptyFileRecord{FolderID: folderID, Name: name, ModTime: modTimeStr})
+		return true
+	}
 
 	healed := false
-	if !hasCformat {
-		if err := ms.UpsertVirtualEmptyFile(folderID, "v1.cformat", modTimeStr); err == nil {
-			vFiles = append(vFiles, cache.VirtualEmptyFileRecord{
-				FolderID: folderID,
-				Name:     "v1.cformat",
-				ModTime:  modTimeStr,
-			})
-			healed = true
-			logger.Log("[WebDAV] 🔧 Auto-reparado fichero de formato Hyper Backup en '%s': 'v1.cformat'", clean)
+	if !hasCformat && add("v1.cformat") {
+		healed = true
+		logger.Log("[WebDAV] 🔧 Auto-reparado fichero de formato Hyper Backup en '%s': 'v1.cformat'", clean)
+	}
+
+	seq, source := int64(0), ""
+	if !hasCinfo || suspect() {
+		if seqMappingItem != nil {
+			seq, source = mfs.extractSeqIDFromSeqMapping(*seqMappingItem), "recuperado de seq_mapping"
+		}
+		if seq <= 1 {
+			if n, ok := mfs.hyperBackupVersionFromConfig(clean); ok {
+				seq, source = n, "deducido de Config/version_info.db.N"
+			}
 		}
 	}
-	if !hasCinfo {
-		maxSeq := mfs.extractSeqIDFromSeqMapping(*seqMappingItem)
-		cinfoName := fmt.Sprintf("v1.%d.-1.0.0.none.none.cinfo", maxSeq)
-		if err := ms.UpsertVirtualEmptyFile(folderID, cinfoName, modTimeStr); err == nil {
-			vFiles = append(vFiles, cache.VirtualEmptyFileRecord{
-				FolderID: folderID,
-				Name:     cinfoName,
-				ModTime:  modTimeStr,
-			})
+	switch {
+	case !hasCinfo:
+		if seq <= 0 {
+			seq, source = 1, "por defecto: sin seq_mapping ni version_info.db en Config"
+		}
+		cinfoName := fmt.Sprintf("v1.%d.-1.0.0.none.none.cinfo", seq)
+		if add(cinfoName) {
 			healed = true
-			logger.Log("[WebDAV] 🔧 Auto-reparado fichero de estado Hyper Backup en '%s': '%s' (seq_id=%d recuperado de seq_mapping)", clean, cinfoName, maxSeq)
+			logger.Log("[WebDAV] 🔧 Auto-reparado fichero de estado Hyper Backup en '%s': '%s' (seq_id=%d %s)", clean, cinfoName, seq, source)
+		}
+	case suspect() && seq <= 1:
+		hbV1Checked.Store(folderID, time.Now()) // v1.1 correcto: tarea con una sola copia
+	case suspect() && seq > 1:
+		// Se añade el bueno sin borrar el v1.1: Hyper Backup se queda con el mayor y
+		// borra los anteriores al terminar la siguiente copia.
+		cinfoName := fmt.Sprintf("v1.%d.-1.0.0.none.none.cinfo", seq)
+		if add(cinfoName) {
+			healed = true
+			logger.Log("[WebDAV] 🔧 Corregido el estado Hyper Backup en '%s': solo había 'v1.1.-1.0.0.none.none.cinfo'; añadido '%s' (seq_id=%d %s)", clean, cinfoName, seq, source)
 		}
 	}
 
 	if healed && mfs.emptyFileManager != nil {
-		mfs.emptyFileManager.ScheduleSave()
+		if mfs.realEmptyFiles() {
+			mfs.emptyFileManager.startMigration() // se sube a la nube como cualquier vacío
+		} else {
+			mfs.emptyFileManager.ScheduleSave()
+		}
 	}
 	return vFiles
+}
+
+type propfindCacheKey struct{}
+
+type propfindEntry struct {
+	fileInfo       os.FileInfo
+	isFolder       bool
+	folderID       int64
+	modTime        time.Time
+	media          *sapi.MediaItem
+	isRecentUpload bool
+}
+
+// propfindDirCache guarda los hijos listados por Readdir dentro de una misma petición
+// PROPFIND para que Stat y OpenFile de x/net/webdav los resuelvan en O(1) sin repetir
+// cientos de miles de consultas a SQLite en carpetas con decenas de miles de archivos.
+// Indexa siempre por ruta exacta y mantiene un índice secundario en minúsculas solo si
+// está activo el modo case-insensitive, preservando la prioridad de coincidencia exacta.
+type propfindDirCache struct {
+	mu      sync.RWMutex
+	entries map[string]propfindEntry
+	lower   map[string]propfindEntry
+}
+
+func withPropfindCache(ctx context.Context) context.Context {
+	if propfindCacheFromContext(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, propfindCacheKey{}, &propfindDirCache{})
+}
+
+func propfindCacheFromContext(ctx context.Context) *propfindDirCache {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(propfindCacheKey{}).(*propfindDirCache)
+	return c
+}
+
+func (c *propfindDirCache) get(cleanPath string, fold bool) (propfindEntry, bool) {
+	c.mu.RLock()
+	e, ok := c.entries[cleanPath]
+	if !ok && fold && c.lower != nil {
+		e, ok = c.lower[strings.ToLower(cleanPath)]
+	}
+	c.mu.RUnlock()
+	return e, ok
+}
+
+func (c *propfindDirCache) putAll(batch, lowerBatch map[string]propfindEntry) {
+	if len(batch) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if len(c.entries) == 0 {
+		c.entries = batch
+		c.lower = lowerBatch
+	} else {
+		for k, v := range batch {
+			c.entries[k] = v
+		}
+		if len(lowerBatch) > 0 {
+			if c.lower == nil {
+				c.lower = make(map[string]propfindEntry, len(lowerBatch))
+			}
+			for k, v := range lowerBatch {
+				if _, exists := c.lower[k]; !exists {
+					c.lower[k] = v
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
 }
 
 type WebDAVDirReader struct {
 	noopDeadProps
 	mfs      *MovistarFS
+	ctx      context.Context
 	path     string
 	folderID int64
 	modTime  time.Time
@@ -3110,6 +4161,27 @@ func (d *WebDAVDirReader) Readdir(count int) ([]os.FileInfo, error) {
 		seen := make(map[string]bool)
 		now := time.Now()
 		ms := d.mfs.MetadataStore()
+		fold := d.mfs.caseInsensitive()
+		pc := propfindCacheFromContext(d.ctx)
+		var pcBatch, pcLower map[string]propfindEntry
+		if pc != nil {
+			pcBatch = make(map[string]propfindEntry, len(subs)+len(media))
+			if fold {
+				pcLower = make(map[string]propfindEntry, len(subs)+len(media))
+			}
+		}
+		addPC := func(childPath string, e propfindEntry) {
+			if pcBatch == nil {
+				return
+			}
+			pcBatch[childPath] = e
+			if pcLower != nil {
+				lk := strings.ToLower(childPath)
+				if _, exists := pcLower[lk]; !exists {
+					pcLower[lk] = e
+				}
+			}
+		}
 
 		d.mfs.cacheMu.RLock()
 		var tombstonesToClear []string
@@ -3117,27 +4189,36 @@ func (d *WebDAVDirReader) Readdir(count int) ([]os.FileInfo, error) {
 			if strings.EqualFold(s.Name, ProxyInternalDir) {
 				continue
 			}
-			childPath := path.Clean(path.Join(d.path, s.Name))
-			childLower := strings.ToLower(childPath)
-			if exp, isTomb := d.mfs.deletedTombstones[childLower]; isTomb && now.Before(exp) {
+			childPath := path.Join(d.path, s.Name)
+			childKey := cacheKey(childPath)
+			if exp, isTomb := d.mfs.deletedTombstones[childKey]; isTomb && now.Before(exp) {
 				if ms != nil {
-					tombstonesToClear = append(tombstonesToClear, childLower)
+					tombstonesToClear = append(tombstonesToClear, childKey)
 				} else {
 					continue
 				}
 			}
 			if !seen[s.Name] && !isOSJunk(s.Name) && !isDuplicatiTestPath(s.Name) {
 				seen[s.Name] = true
-				list = append(list, &VirtualFileInfo{name: s.Name, size: 0, mode: os.ModeDir | 0755, modTime: parseTime(s.ModificationDate), isDir: true})
+				mt := parseTime(s.ModificationDate)
+				fi := &VirtualFileInfo{name: s.Name, size: 0, mode: os.ModeDir | 0755, modTime: mt, isDir: true}
+				list = append(list, fi)
+				addPC(childKey, propfindEntry{
+					fileInfo: fi,
+					isFolder: true,
+					folderID: s.ID,
+					modTime:  mt,
+				})
 			}
 		}
 
+		hasRecentUploads := len(d.mfs.uploadCache) > 0
 		for _, m := range media {
-			childPath := path.Clean(path.Join(d.path, m.Name))
-			childLower := strings.ToLower(childPath)
-			if exp, isTomb := d.mfs.deletedTombstones[childLower]; isTomb && now.Before(exp) {
+			childPath := path.Join(d.path, m.Name)
+			childKey := cacheKey(childPath)
+			if exp, isTomb := d.mfs.deletedTombstones[childKey]; isTomb && now.Before(exp) {
 				if ms != nil {
-					tombstonesToClear = append(tombstonesToClear, childLower)
+					tombstonesToClear = append(tombstonesToClear, childKey)
 				} else {
 					continue
 				}
@@ -3145,42 +4226,103 @@ func (d *WebDAVDirReader) Readdir(count int) ([]os.FileInfo, error) {
 			name := m.Name
 			if !seen[name] && !isOSJunk(name) && !isDuplicatiTestPath(name) {
 				seen[name] = true
-				list = append(list, &VirtualFileInfo{name: name, size: m.Size, mode: 0644, modTime: parseTime(m.ModificationDate), isDir: false})
+				size := m.Size
+				modTime := parseTime(m.ModificationDate)
+				isRecent := false
+				if hasRecentUploads {
+					if mem, ok := d.mfs.recentUpload(childKey, &m); ok {
+						size = mem.Size
+						modTime = mem.ModTime
+						isRecent = true
+					}
+				}
+				fi := &VirtualFileInfo{name: name, size: size, mode: 0644, modTime: modTime, isDir: false}
+				list = append(list, fi)
+				if pcBatch != nil {
+					var mcPtr *sapi.MediaItem
+					if !isRecent {
+						mc := m
+						mcPtr = &mc
+					}
+					addPC(childKey, propfindEntry{
+						fileInfo:       fi,
+						isFolder:       false,
+						media:          mcPtr,
+						isRecentUpload: isRecent,
+					})
+				}
 			}
 		}
 
 		for _, mem := range d.mfs.uploadCache {
-			childPath := path.Clean(path.Join(d.path, mem.Name))
-			childLower := strings.ToLower(childPath)
-			if exp, isTomb := d.mfs.deletedTombstones[childLower]; isTomb && now.Before(exp) {
+			childPath := path.Join(d.path, mem.Name)
+			childKey := cacheKey(childPath)
+			if exp, isTomb := d.mfs.deletedTombstones[childKey]; isTomb && now.Before(exp) {
 				continue
 			}
 			if mem.FolderID == d.folderID && !seen[mem.Name] && !isOSJunk(mem.Name) && !isDuplicatiTestPath(mem.Name) {
 				seen[mem.Name] = true
-				list = append(list, &VirtualFileInfo{name: mem.Name, size: mem.Size, mode: 0644, modTime: mem.ModTime, isDir: false})
+				fi := &VirtualFileInfo{name: mem.Name, size: mem.Size, mode: 0644, modTime: mem.ModTime, isDir: false}
+				list = append(list, fi)
+				addPC(childKey, propfindEntry{
+					fileInfo:       fi,
+					isFolder:       false,
+					isRecentUpload: true,
+				})
 			}
 		}
 		d.mfs.cacheMu.RUnlock()
+
+		if (d.path == "/" || d.path == ".") && config.GalleryEnabled() && !d.mfs.hasRealGalleryConflict() {
+			galleryDir := config.GalleryDir()
+			if !seen[galleryDir] {
+				seen[galleryDir] = true
+				mt := now.UTC()
+				if idx, gErr := d.mfs.getGalleryIndex(); gErr == nil && idx != nil {
+					mt = idx.lookupDirModTime("/"+galleryDir, false)
+				}
+				list = append(list, &VirtualFileInfo{name: galleryDir, size: 0, mode: os.ModeDir | 0755, modTime: mt, isDir: true})
+			}
+		}
 
 		if ms != nil {
 			if vFiles, vErr := ms.ListVirtualEmptyFilesInFolder(d.folderID); vErr == nil {
 				vFiles = d.mfs.autoHealHyperBackupWriter(d.path, d.folderID, media, vFiles)
 				d.mfs.cacheMu.RLock()
 				for _, vf := range vFiles {
-					childPath := path.Clean(path.Join(d.path, vf.Name))
-					childLower := strings.ToLower(childPath)
-					if exp, isTomb := d.mfs.deletedTombstones[childLower]; isTomb && now.Before(exp) {
+					childPath := path.Join(d.path, vf.Name)
+					childKey := cacheKey(childPath)
+					if exp, isTomb := d.mfs.deletedTombstones[childKey]; isTomb && now.Before(exp) {
 						continue
 					}
 					name := vf.Name
 					if !seen[name] && !isOSJunk(name) && !isDuplicatiTestPath(name) {
 						seen[name] = true
 						modTime := parseTime(sapi.FlexDate(vf.ModTime))
-						list = append(list, &VirtualFileInfo{name: name, size: 0, mode: 0644, modTime: modTime, isDir: false})
+						fi := &VirtualFileInfo{name: name, size: 0, mode: 0644, modTime: modTime, isDir: false}
+						list = append(list, fi)
+						if pcBatch != nil {
+							vMedia := &sapi.MediaItem{
+								ID:               fmt.Sprintf("virtual:%d:%s", d.folderID, name),
+								Name:             name,
+								FolderID:         d.folderID,
+								Size:             0,
+								ModificationDate: sapi.FlexDate(vf.ModTime),
+							}
+							addPC(childKey, propfindEntry{
+								fileInfo: fi,
+								isFolder: false,
+								media:    vMedia,
+							})
+						}
 					}
 				}
 				d.mfs.cacheMu.RUnlock()
 			}
+		}
+
+		if pc != nil && len(pcBatch) > 0 {
+			pc.putAll(pcBatch, pcLower)
 		}
 
 		if len(tombstonesToClear) > 0 {
@@ -3273,3 +4415,162 @@ var (
 	_ webdav.FileSystem   = (*MovistarFS)(nil)
 	_ webdav.ContentTyper = (*VirtualFileInfo)(nil)
 )
+
+// smallFileCacheBudget es el tope de memoria del contenido de archivos pequeños que
+// se guarda tras leerlos (WEBDAV_SMALLFILE_CACHE_MB, por defecto 32 MB): sin tope, un
+// escaneo de un servidor multimedia (miles de subtítulos y .nfo en 15 min) acumulaba cientos de MB.
+func smallFileCacheBudget() int64 {
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEBDAV_SMALLFILE_CACHE_MB"))); err == nil && v >= 0 {
+		return int64(v) << 20
+	}
+	return 32 << 20
+}
+
+// trimSmallFileCacheLocked quita lo caducado (15 min) como mucho cada 30 s y, si el
+// contenido guardado pasa del tope, descarta el de lo más antiguo (se volverá a
+// descargar si hace falta). Con cacheMu tomado.
+func (mfs *MovistarFS) trimSmallFileCacheLocked(now time.Time) {
+	var total int64
+	sweep := now.Sub(mfs.lastCacheSweep) > 30*time.Second
+	if sweep {
+		mfs.lastCacheSweep = now
+	}
+	for pth, mem := range mfs.uploadCache {
+		if sweep && now.Sub(mem.CachedAt) > 15*time.Minute {
+			delete(mfs.uploadCache, pth)
+			continue
+		}
+		total += int64(len(mem.Content))
+	}
+	budget := smallFileCacheBudget()
+	if total <= budget {
+		return
+	}
+	type entry struct {
+		mem *MemoryFile
+		at  time.Time
+	}
+	var withContent []entry
+	for _, mem := range mfs.uploadCache {
+		// Solo lo que ya está en la nube (con ID): se puede volver a descargar.
+		if len(mem.Content) > 0 && mem.ID != "" && !strings.HasPrefix(mem.ID, "virtual:") {
+			withContent = append(withContent, entry{mem, mem.CachedAt})
+		}
+	}
+	sort.Slice(withContent, func(i, j int) bool { return withContent[i].at.Before(withContent[j].at) })
+	for _, e := range withContent {
+		if total <= budget {
+			break
+		}
+		total -= int64(len(e.mem.Content))
+		e.mem.Content = nil
+	}
+}
+
+// PrefillTinyContent guarda en segundo plano, una sola vez, el contenido de los
+// archivos diminutos (fichas del chunker...) que aún no se tienen: así un listado en
+// frío (tras reiniciar el montaje) no los descarga uno a uno. URL de 50 en 50 y dos
+// descargas a la vez, para no competir con subidas ni reproducciones.
+func (mfs *MovistarFS) PrefillTinyContent(ctx context.Context) {
+	ms := mfs.MetadataStore()
+	if ms == nil || mfs.client == nil {
+		return
+	}
+	total := 0
+	for ctx.Err() == nil {
+		items, err := ms.ListTinyMissing(200)
+		if err != nil || len(items) == 0 {
+			break
+		}
+		ids := make([]string, 0, len(items))
+		for _, it := range items {
+			ids = append(ids, it.ID)
+		}
+		if err := mfs.client.RenewDownloadURLs(ids); err != nil {
+			logger.Log("[WebDAV] ⚠️ Relleno de archivos diminutos interrumpido: %v", err)
+			return
+		}
+		jobs := make(chan sapi.MediaItem)
+		var wg sync.WaitGroup
+		var failed atomic.Int64
+		for w := 0; w < 2; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for it := range jobs {
+					rc, err := mfs.client.DownloadFileStream(it)
+					if err != nil {
+						failed.Add(1)
+						continue
+					}
+					b, err := io.ReadAll(io.LimitReader(rc, cache.TinyContentMax+1))
+					_ = rc.Close()
+					if err != nil || int64(len(b)) != it.Size {
+						failed.Add(1)
+						continue
+					}
+					ms.PutTinyContent(it.ID, it.ETag, b)
+				}
+			}()
+		}
+		for _, it := range items {
+			if ctx.Err() != nil {
+				break
+			}
+			jobs <- it
+		}
+		close(jobs)
+		wg.Wait()
+		total += len(items) - int(failed.Load())
+		if int(failed.Load()) == len(items) {
+			// Nada se pudo descargar en esta tanda: no insistir en bucle.
+			logger.Log("[WebDAV] ⚠️ Relleno de archivos diminutos detenido: ninguna descarga de la tanda funcionó")
+			return
+		}
+	}
+	if total > 0 {
+		logger.Log("[WebDAV] 📦 Guardado el contenido de %d archivos diminutos (listados en frío sin descargarlos)", total)
+	}
+}
+
+// deleteFolderInParts borra una carpeta que la nube no deja borrar de una vez
+// porque tiene más elementos de los permitidos por operación (FOL-1036,
+// folders.softdelete-updates-limit, 1000 en Movistar/O2): primero sus subcarpetas
+// (por partes si también lo necesitan), luego sus archivos uno a uno y al final la
+// carpeta, ya vacía. Todo va a la papelera, como un borrado normal. Si algo falla
+// a mitad, lo borrado queda borrado y repetir el DELETE continúa donde se quedó.
+func (mfs *MovistarFS) deleteFolderInParts(folderID int64, name string) error {
+	logger.Log("[WebDAV] 🧩 La carpeta '%s' (ID: %d) supera el límite de elementos por operación (FOL-1036): se borra por partes.", name, folderID)
+	subs, err := mfs.client.ListAllSubfolders(folderID)
+	if err != nil {
+		return fmt.Errorf("listar subcarpetas de '%s': %w", name, err)
+	}
+	for _, sf := range subs {
+		err := mfs.client.DeleteFolder(sf.ID, false)
+		if errors.Is(err, sapi.ErrFolderUpdatesLimit) {
+			err = mfs.deleteFolderInParts(sf.ID, sf.Name)
+		}
+		if err != nil {
+			return fmt.Errorf("borrar la subcarpeta '%s': %w", sf.Name, err)
+		}
+	}
+	media, err := mfs.client.ListAllMediaInFolder(folderID)
+	if err != nil {
+		return fmt.Errorf("listar archivos de '%s': %w", name, err)
+	}
+	done := 0
+	for _, m := range media {
+		if m.ID == "" || strings.HasPrefix(m.ID, "virtual:") {
+			continue
+		}
+		if err := mfs.client.DeleteFile(m.ID, m.Name); err != nil {
+			return fmt.Errorf("borrar '%s' (%d de %d borrados): %w", m.Name, done, len(media), err)
+		}
+		done++
+		if done%100 == 0 {
+			logger.Log("[WebDAV] 🧩 '%s': %d de %d archivos borrados...", name, done, len(media))
+		}
+	}
+	logger.Log("[WebDAV] 🧩 '%s': %d archivos y %d subcarpetas borrados; se borra la carpeta.", name, done, len(subs))
+	return mfs.client.DeleteFolder(folderID, false)
+}

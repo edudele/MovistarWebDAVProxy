@@ -3,20 +3,48 @@ name: Build and Push Docker Image
 on:
   push:
     tags: [ 'v*.*.*' ]
+    branches: [ 'dev' ]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag to build and publish (e.g. v2.7.0)'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version tag to build and publish (e.g. v2.6.9)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build-and-push:
-    # Solo en el repositorio original: los forks no tienen los secretos de Docker Hub
-    # (el fork publica en GHCR con ghcr-publish.yml).
     if: github.repository == 'uniextra/MovistarWebDAVProxy'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Resolve app version
+        id: app_version
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${{ github.ref_name }}"
+          elif [ "${{ github.ref_name }}" = "dev" ]; then
+            BASE_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v0.0.0')"
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            VERSION="${BASE_TAG}-dev-${SHORT_SHA}"
+          else
+            VERSION="$(git describe --tags --abbrev=0 2>/dev/null || echo 'dev')"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
@@ -32,6 +60,8 @@ jobs:
           load: true
           tags: movistar-webdav-proxy:scan
           platforms: linux/amd64
+          build-args: |
+            APP_VERSION=${{ steps.app_version.outputs.version }}
 
       - name: Run Trivy vulnerability scanner
         run: |
@@ -55,10 +85,11 @@ jobs:
         with:
           images: uniextra/movistar-webdav-proxy
           tags: |
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.version != '' }}
+            type=semver,pattern={{version}},value=${{ steps.app_version.outputs.version }},enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.app_version.outputs.version }},enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.version != '' }}
+            type=semver,pattern={{major}},value=${{ steps.app_version.outputs.version }},enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.version != '' }}
+            type=raw,value=dev,enable=${{ github.ref_name == 'dev' }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
@@ -69,3 +100,5 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            APP_VERSION=${{ steps.app_version.outputs.version }}

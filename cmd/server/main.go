@@ -16,33 +16,27 @@ import (
 	"movistar-webdav-proxy/internal/cache"
 	"movistar-webdav-proxy/internal/config"
 	"movistar-webdav-proxy/internal/logger"
+	"movistar-webdav-proxy/internal/notifier"
 	"movistar-webdav-proxy/internal/sapi"
 	"movistar-webdav-proxy/internal/webclient"
 	"movistar-webdav-proxy/internal/webdav"
 	"movistar-webdav-proxy/internal/webui"
 )
 
-const AppVersion = config.Version
+var AppVersion = config.Version
 
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "-healthcheck" || os.Args[1] == "--healthcheck") {
 		os.Exit(runHealthcheck())
 	}
 
-	logFileErr := setupPersistentLog()
-	defer logger.DisableFileSink()
-
 	logger.Log("=====================================================")
 	logger.Log("🚀 Movistar Cloud WebDAV Proxy %s (Nativo en Go)", AppVersion)
 	logger.Log("=====================================================")
-	if p := logger.FileSinkPath(); p != "" {
-		logger.Log("[Logs] 📝 Log persistente en %s (LOG_FILE)", p)
-	} else if logFileErr != nil {
-		logger.Log("[Logs] ⚠️ No se pudo activar el log persistente: %v", logFileErr)
-	}
 
 	davAuth := config.LoadWebDAVAuthConfig()
 	uiAuth := config.LoadWebUIAuthConfig()
+	var startupWarnings []string
 
 	if davAuth.AuthDisabled {
 		logger.Log("=====================================================")
@@ -51,6 +45,12 @@ func main() {
 	} else if !davAuth.HasCredentials() {
 		if davAuth.RequireAuth {
 			logger.Log("[FATAL] ❌ REQUIRE_AUTH=true pero no se han configurado WEBDAV_USER y WEBDAV_PASSWORD. Abortando arranque.")
+			_ = notifier.Alert(
+				"",
+				"❌", "Sin autenticación configurada",
+				"No se pudo inicializar el cliente de conexión con Movistar/O2 Cloud usando la configuración actual. \nREQUIRE_AUTH=true pero no se han configurado WEBDAV_USER y WEBDAV_PASSWORD. Modifica el archivo de configuración y reinicia el contenedor.",
+				"Abortando arranque",
+			)
 			os.Exit(1)
 		}
 		logger.Log("=====================================================")
@@ -62,16 +62,24 @@ func main() {
 		logger.Log("[Security] 🔒 Autenticación habilitada para WebDAV (Basic Auth: %s) y Panel Web (Formulario Web: %s)", logger.Mask(davAuth.Username), logger.Mask(uiAuth.Username))
 	}
 
+	// cargar configuración
 	cfg := config.LoadAccountConfig("")
+	// Actualizamos con las credenciales guardadas. Estas prevalecen ante variables del entorno TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID ??
+	if cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" {
+		notifier.Default.UpdateCredentials(cfg.TelegramBotToken, cfg.TelegramChatID)
+	}
+	// La configuración propia del proxy (modo web, guardada desde el panel) manda.
+	notifier.LoadStored()
+
 	if config.WebSessionEnabled() {
 		// El modo de autenticación se anuncia al iniciar la sesión web.
 		// En modo web no hay vinculación OAuth que indique el proveedor:
 		// WEB_PROVIDER=o2 usa la web de O2 Cloud (por defecto, Movistar Cloud).
-		if p := strings.ToLower(strings.TrimSpace(os.Getenv("WEB_PROVIDER"))); p == "o2" || p == "movistar" {
+		if p := webProvider(os.Getenv("WEB_PROVIDER")); p != "" {
 			cfg.Provider = p
 		}
 		webclient.SetProvider(cfg.Provider)
-		logger.Log("[WebSession] 🌐 Proveedor: %s (%s)", cfg.Provider, webclient.PortalURL)
+		logger.Log("[WebSession] 🌐 Proveedor: %s (%s)", webclient.PortalName(), webclient.PortalURL)
 	} else if cfg.DeviceID != "" {
 		logger.Log("[WebDAV] 💻 Modo Autenticación: CLIENTE OFICIAL WINDOWS (%s)", logger.Mask(cfg.DeviceID))
 	} else if cfg.RefreshToken != "" {
@@ -80,11 +88,48 @@ func main() {
 		logger.Log("[WebDAV] 🌐 Modo Autenticación: Sesión Web (Fallback)")
 	} else {
 		logger.Log("[!] ⚠️ No se encontraron credenciales. Abre el panel web para vincular.")
+		startupWarnings = append(startupWarnings, "Cuenta de Movistar/O2 Cloud sin vincular")
+		// Se mantiene por dejarlo bien claro al usuario
+		_ = notifier.Alert(
+			"", // se mandará siempre, sino poner faltan_credenciales para recibir 1 a la hora
+			"⛔", "Sin credenciales configuradas, cuenta no vinculada",
+			"El Proxy WebDAV ha arrancado pero no hay ninguna cuenta vinculada. Accede al panel web para vincular tu cuenta de Movistar/O2 Cloud y activar el acceso.",
+			"Arranque sin sesión activa, en espera de vinculación",
+		)
+
+		// PDTE No debería iniciarse servicios para evitar bloqueos, aborar arranque os.Exit(1) ????  o bien luego aplicar SetRunning(false) para pararlo??
 	}
 
+	// mejoras logs, indicamos valores User-Agent, cuando no esté en modo web
+	if !config.WebSessionEnabled() {
+		if auth.IsDesktopProfile() {
+			logger.Log("[Auth] 🔧 Perfil de cliente SAPI: desktop (como el cliente oficial de Windows: HTTP/1.1, X-deviceid fol-, sin renovar en apiseg). SAPI_CLIENT_PROFILE=browser para el perfil de navegador.")
+		} else {
+			logger.Log("[Auth] 🔧 Perfil de cliente SAPI: browser (HTTP/2, X-deviceid web-).")
+		}
+		if sapiUA, custom := auth.GetSAPIUserAgentInfo(); custom {
+			logger.Log("[Auth] 🔧 SAPI_USER_AGENT modificado: %s", sapiUA)
+		} else {
+			logger.Log("[Auth] 🔧 SAPI_USER_AGENT usando valor por defecto: %s", sapiUA)
+		}
+
+		if desktopUA, custom := auth.GetDesktopUserAgentInfo(); custom {
+			logger.Log("[Auth] 🔧 DESKTOP_USER_AGENT modificado: %s", desktopUA)
+		} else {
+			logger.Log("[Auth] 🔧 DESKTOP_USER_AGENT usando valor por defecto: %s", desktopUA)
+		}
+	}
+
+	// log Huella TLS (uTLS)
 	client, err := sapi.NewClient(cfg)
 	if err != nil {
 		logger.Log("[FATAL] Error inicializando cliente SAPI: %v", err)
+		_ = notifier.Alert(
+			"",
+			"❌", "Fallo crítico en cliente SAPI",
+			"No se pudo inicializar el cliente de conexión con Movistar/O2 Cloud usando la configuración actual. El proxy se ha detenido. Revisa los archivos de configuración o logs y reinicia el contenedor.",
+			err.Error(),
+		)
 		os.Exit(1)
 	}
 
@@ -99,6 +144,12 @@ func main() {
 		})
 		if err != nil {
 			logger.Log("[FATAL] Error iniciando la sesión web (Chromium): %v", err)
+			_ = notifier.Alert(
+				"",
+				"❌", "Fallo crítico al iniciar el navegador (Modo Web)",
+				"No se pudo arrancar (NewSession) el navegador sin pantalla con el perfil indicado y el proxy se ha detenido.",
+				err.Error(),
+			)
 			os.Exit(1)
 		}
 		defer webSess.Close()
@@ -108,7 +159,14 @@ func main() {
 		logger.Log("[WebDAV] 🌐 Modo Autenticación: SESIÓN WEB (navegador)")
 		checkCtx, checkCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		if !webSess.CheckLogin(checkCtx) {
-			logger.Log("[!] ⚠️ Sesión web no iniciada. Abre el panel en /web-login/ para iniciar sesión en Movistar Cloud.")
+			logger.Log("[!] ⚠️ Sesión web no iniciada. Abre el panel en /web-login/ para iniciar sesión en %s.", webclient.PortalName())
+			startupWarnings = append(startupWarnings, "Sesión web pendiente de iniciar en /web-login/")
+			_ = notifier.Alert(
+				"",
+				"⛔", "Sesión web no iniciada (Modo Web)",
+				"Accede al panel web en /web-login/ para iniciar sesión en Movistar/O2 Cloud.",
+				"Arranque sin sesión activa, en espera de vinculación",
+			)
 		}
 		checkCancel()
 	}
@@ -127,6 +185,7 @@ func main() {
 		metaStore, msErr = cache.NewMetadataStore(dbPath)
 		if msErr != nil {
 			logger.Log("[WARN] Error inicializando SQLite MetadataStore en %s: %v", maskDBPath(dbPath), msErr)
+			startupWarnings = append(startupWarnings, "Error inicializando base de datos SQLite")
 		} else {
 			logger.Log("[Metadata] 🗄️ SQLite MetadataStore inicializado en %s", maskDBPath(dbPath))
 			defer metaStore.Close()
@@ -135,6 +194,7 @@ func main() {
 
 	maxDown, maxUp := config.TransferLimits(client.WebMode())
 	webdav.SetTransferLimits(maxDown, maxUp)
+	webui.LoadUploadBandwidth()
 	if client.WebMode() && strings.TrimSpace(os.Getenv("SAPI_MAX_CONCURRENT")) == "" {
 		// En modo web las llamadas a la API ya las limita el navegador; aquí solo hay
 		// que dejar sitio a cada transferencia para que una subida no frene las lecturas.
@@ -144,6 +204,15 @@ func main() {
 
 	// 1. Servidor WebDAV (sin ReadTimeout/WriteTimeout globales para no cortar transferencias grandes)
 	webdavServer := webdav.NewServerWithAuth(client, davAuth, metaStore)
+	if config.GalleryEnabled() {
+		logger.Log("[WebDAV] 🖼️ Galería virtual habilitada en /%s (layout: %s, subir: %v, borrar: %v)",
+			config.GalleryDir(), config.GalleryLayout(), config.GalleryUpload(), config.GalleryDelete())
+	}
+	if !client.HasCredentials() {
+		webdavServer.SetRunning(false)
+		logger.Log("[WebDAV] ⏸️ Proxy WebDAV pausado: esperando vinculación de cuenta en el panel web.")
+		startupWarnings = append(startupWarnings, "Proxy WebDAV pausado: esperando vinculación de cuenta en el panel web")
+	}
 
 	syncInterval := config.GetSyncInterval()
 	logger.Log("[Metadata] ⏱️ Intervalo de sincronización periódica: %v (SYNC_INTERVAL_SEC)", syncInterval)
@@ -151,9 +220,21 @@ func main() {
 		fs.SetSyncInterval(syncInterval)
 	}
 
+	// El perfil desktop renueva la sesión al arrancar (OfficialStartup). La sincronización
+	// inicial espera a que termine: si no, tras un rato apagado sale con la sesión guardada,
+	// ya caducada, a la vez que la renovación, y se lleva un 401 (20/11/2026).
+	startupDone := make(chan struct{})
+	if !client.OfficialHeartbeatEnabled() {
+		close(startupDone)
+	}
+
 	// 2. Sincronización inicial de metadatos en segundo plano si hay credenciales activas
 	if metaStore != nil && !client.IsSessionExpired() && (client.WebMode() || cfg.RefreshToken != "" || cfg.DeviceID != "" || cfg.JSessionID != "") {
 		go func() {
+			select {
+			case <-startupDone:
+			case <-time.After(startupSyncWait):
+			}
 			logger.Log("[Metadata] 🔄 Iniciando sincronización de metadatos en segundo plano...")
 			if _, syncErr := metaStore.SyncChanges(client, false); syncErr != nil {
 				logger.Log("[Metadata] ⚠️ Error en sincronización inicial de metadatos: %v", syncErr)
@@ -161,6 +242,7 @@ func main() {
 				logger.Log("[Metadata] ✔ Sincronización inicial de metadatos completada.")
 				if fs := webdavServer.FS(); fs != nil {
 					fs.RecordSyncTime(time.Now())
+					fs.BootstrapEmptyFiles()
 				}
 			}
 		}()
@@ -169,7 +251,16 @@ func main() {
 	// 3. Workers KeepAlive y DeltaSync en segundo plano con Context para shutdown limpio
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go runKeepAlive(ctx, client, webdavServer.IsRunning)
+	if client.OfficialHeartbeatEnabled() {
+		// Perfil desktop: arranque y latido como el cliente oficial de Windows.
+		go func() {
+			client.OfficialStartup()
+			close(startupDone)
+			runOfficialHeartbeat(ctx, client, webdavServer.IsRunning)
+		}()
+	} else {
+		go runKeepAlive(ctx, client, webdavServer.IsRunning)
+	}
 	go runDeltaSync(ctx, client, webdavServer.IsRunning, webdavServer.MetadataStore, webdavServer.FS, syncInterval)
 
 	webdavPort := "8080"
@@ -189,18 +280,41 @@ func main() {
 		logger.Log("[WebDAV] ✔ Servidor WebDAV escuchando en :%s", webdavPort)
 		if err := davHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Log("[FATAL] Error en servidor WebDAV: %v", err)
+			_ = notifier.Alert("", "🛑", "Servidor WebDAV detenido", "El servidor WebDAV se detuvo inesperadamente.", err.Error())
 		}
 	}()
 
-	// 3. Servidor Web UI
+	// 4. Servidor Web UI
+	// avisará por telegram si OnSessionExpired, al cargas notificaciones
 	uiServer := webui.NewServerWithAuth(client, webdavServer, uiAuth)
+	webdavServer.SetBrowserAuth(uiServer.BrowserAuth())
+	go watchHealth(ctx, webSess)
+	watchUploadSizeLimit()
+	// Contenido de los archivos diminutos (fichas del chunker...), una vez y en segundo
+	// plano cuando la base local esté sincronizada.
+	go func() {
+		for ctx.Err() == nil {
+			if fs := webdavServer.FS(); fs != nil {
+				if ms := fs.MetadataStore(); ms != nil && ms.HasInitialSync() {
+					fs.PrefillTinyContent(ctx)
+					return
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}()
+	go uiServer.UpdateChecker().Start(ctx, time.Hour)
 	if webSess != nil {
 		view := webSess.LoginView()
 		uiServer.SetWebLogin(view.Handler("/web-login/"))
+		uiServer.SetWebRelogin(webSess.ReloginView().Handler("/web-relogin/"))
 		acct := &accountState{}
 		go runWebHousekeeping(ctx, client, webSess.LoggedIn, acct)
 		uiServer.SetWebSessionStatus(func() map[string]interface{} { return acct.status(webSess.Status()) })
-		webSess.SetExpiryWarning(uiServer.NotifySessionExpiring)
 	}
 	webPort := "5000"
 	if p := strings.TrimSpace(os.Getenv("PORT")); p != "" {
@@ -219,8 +333,28 @@ func main() {
 		logger.Log("[WebUI] ✔ Panel de Control escuchando en :%s", webPort)
 		if err := uiHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Log("[FATAL] Error en servidor Web UI: %v", err)
+			_ = notifier.Alert("", "🛑", "Servidor WebUI detenido", "El panel de control WebUI se detuvo inesperadamente.", err.Error())
 		}
 	}()
+
+	// Aviso inicial, revisamos si hay avisos.	PDTE completar con getLocalIP() aunque debería tener variable config mejor WEBUI_URL
+	avisoInicialIcon := "🚀"
+	avisoInicialTitle := "WebDAV Proxy iniciado"
+	avisoInicialBody := "El servicio Movistar/O2 Cloud ha arrancado correctamente."
+
+	if len(startupWarnings) > 0 {
+		avisoInicialIcon = "⚠️"
+		avisoInicialTitle = "WebDAV Proxy iniciado con avisos"
+		avisoInicialBody = "El servicio ha arrancado, pero requiere atención:\n• " + strings.Join(startupWarnings, "\n• ")
+	}
+
+	_ = notifier.Alert(
+		"",
+		avisoInicialIcon,
+		avisoInicialTitle,
+		avisoInicialBody,
+		fmt.Sprintf("WebDAV :%s | Panel Web :%s\nVersión: %s", webdavPort, webPort, AppVersion),
+	)
 
 	// Manejo de señales de terminación
 	sigChan := make(chan os.Signal, 1)
@@ -252,28 +386,6 @@ func main() {
 	}
 
 	logger.Log("[System] ✔ Servidores cerrados correctamente. Hasta pronto.")
-}
-
-// setupPersistentLog replica los logs en un fichero rotado dentro del volumen
-// de tokens (único directorio escribible con read_only: true). LOG_FILE
-// permite cambiar la ruta o desactivarlo con "off".
-func setupPersistentLog() error {
-	path := strings.TrimSpace(os.Getenv("LOG_FILE"))
-	switch strings.ToLower(path) {
-	case "off", "false", "0", "no", "none", "-":
-		return nil
-	case "":
-		path = filepath.Join(config.TokensDir, "logs", "proxy.log")
-	}
-	maxMB := 5
-	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LOG_FILE_MAX_MB"))); err == nil && v > 0 {
-		maxMB = v
-	}
-	backups := 3
-	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LOG_FILE_BACKUPS"))); err == nil && v > 0 {
-		backups = v
-	}
-	return logger.EnableFileSink(path, int64(maxMB)<<20, backups)
 }
 
 func runHealthcheck() int {
@@ -310,40 +422,47 @@ func computeKeepAliveInterval(expiresInStr string, consecutiveFailures int) time
 	return 5 * time.Minute
 }
 
-// recoverySchedule define cada cuánto se intenta recuperar sola una sesión
-// marcada como expirada. Crece para no castigar a apiseg/SAPI si la
-// vinculación está realmente revocada.
-var recoverySchedule = []time.Duration{
-	5 * time.Minute,
-	15 * time.Minute,
-	30 * time.Minute,
-	1 * time.Hour,
-	2 * time.Hour,
-	4 * time.Hour,
-}
-
-func computeRecoveryInterval(attempt int) time.Duration {
-	if attempt < 0 {
-		attempt = 0
+// runOfficialHeartbeat late como el cliente oficial de Windows: system/information
+// cada minuto y, cada cinco, subscription/plan, subscription, profile/role,
+// get-update-info y get-storage-space. Sustituye a runKeepAlive en el perfil desktop.
+func runOfficialHeartbeat(ctx context.Context, client *sapi.Client, isRunning func() bool) {
+	ticker := time.NewTicker(config.HeartbeatInterval())
+	defer ticker.Stop()
+	lastFull := time.Now()
+	expiredLogged := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if isRunning != nil && !isRunning() {
+			continue
+		}
+		if client.IsSessionExpired() {
+			if !expiredLogged {
+				logger.Log("[KeepAlive] ⏸️ Sesión expirada pendiente de revinculación en el panel web. Pausando el latido.")
+				expiredLogged = true
+			}
+			continue
+		}
+		expiredLogged = false
+		if err := client.OfficialMinuteBeat(); err != nil {
+			logger.Log("[KeepAlive] ⚠️ system/information: %v", err)
+		}
+		if time.Since(lastFull) >= config.HeartbeatFullInterval()-time.Second {
+			lastFull = time.Now()
+			if err := client.OfficialFiveMinuteBeat(); err != nil {
+				logger.Log("[KeepAlive] ⚠️ Ronda de 5 minutos con error (la sesión sigue activa salvo aviso): %v", err)
+			} else {
+				logger.Log("[KeepAlive] 💓 Sesión verificada en Movistar Cloud (HTTP 200).")
+			}
+		}
 	}
-	if attempt < len(recoverySchedule) {
-		return recoverySchedule[attempt]
-	}
-	return 6 * time.Hour
-}
-
-func autoRecoveryEnabled() bool {
-	v := strings.TrimSpace(strings.ToLower(os.Getenv("SESSION_AUTO_RECOVERY")))
-	return v != "false" && v != "0" && v != "off" && v != "no"
 }
 
 func runKeepAlive(ctx context.Context, client *sapi.Client, isRunning func() bool) {
 	consecutiveFailures := 0
-	recoveryAttempts := 0
-	autoRecover := autoRecoveryEnabled()
-	if !autoRecover {
-		logger.Log("[KeepAlive] ℹ️ Recuperación automática de sesión desactivada (SESSION_AUTO_RECOVERY=false).")
-	}
 	timer := time.NewTimer(5 * time.Minute)
 	defer timer.Stop()
 
@@ -360,7 +479,7 @@ func runKeepAlive(ctx context.Context, client *sapi.Client, isRunning func() boo
 			if client.WebMode() {
 				// En modo web la comprobación también mantiene viva la sesión de la web.
 				if client.RefreshSession() {
-					logger.Log("[KeepAlive] 💓 Sesión web verificada en Movistar Cloud.")
+					logger.Log("[KeepAlive] 💓 Sesión web verificada en %s.", webclient.PortalName())
 				}
 				timer.Reset(5 * time.Minute)
 				continue
@@ -370,24 +489,9 @@ func runKeepAlive(ctx context.Context, client *sapi.Client, isRunning func() boo
 				continue
 			}
 			if client.IsSessionExpired() {
-				if !autoRecover {
-					timer.Reset(5 * time.Minute)
-					continue
-				}
-				logger.Log("[KeepAlive] 🩺 Sesión expirada: intento de recuperación automática #%d...", recoveryAttempts+1)
-				if client.TryRecoverSession() {
-					recoveryAttempts = 0
-					consecutiveFailures = 0
-					timer.Reset(computeKeepAliveInterval(client.GetConfig().ExpiresIn, 0))
-					continue
-				}
-				next := computeRecoveryInterval(recoveryAttempts + 1)
-				recoveryAttempts++
-				logger.Log("[KeepAlive] ⏸️ La sesión sigue expirada. Próximo intento automático en %v (o revincula desde el panel web).", next)
-				timer.Reset(next)
+				timer.Reset(5 * time.Minute)
 				continue
 			}
-			recoveryAttempts = 0
 
 			space, err := client.GetStorageSpace()
 			if err == nil && space != nil {
@@ -400,12 +504,6 @@ func runKeepAlive(ctx context.Context, client *sapi.Client, isRunning func() boo
 				}
 				if client.IsSessionExpired() {
 					consecutiveFailures = 0
-					if autoRecover {
-						first := computeRecoveryInterval(0)
-						logger.Log("[KeepAlive] ⏸️ Sesión expirada. Primer intento de recuperación automática en %v.", first)
-						timer.Reset(first)
-						continue
-					}
 					logger.Log("[KeepAlive] ⏸️ Sesión expirada pendiente de revinculación en el panel web. Pausando comprobaciones periódicas.")
 				} else if strings.Contains(errStr, "401") || strings.Contains(errStr, "sesión expirada") || strings.Contains(errStr, "no autorizada") {
 					// GetStorageSpace -> DoRequest ya ejecutó RefreshSession() internamente al recibir 401.
@@ -421,6 +519,10 @@ func runKeepAlive(ctx context.Context, client *sapi.Client, isRunning func() boo
 		}
 	}
 }
+
+// startupSyncWait: lo más que espera la sincronización inicial a que termine el
+// arranque como el cliente oficial (que normalmente tarda menos de un segundo).
+const startupSyncWait = 30 * time.Second
 
 func runDeltaSync(ctx context.Context, client *sapi.Client, isRunning func() bool, getMetaStore func() *cache.MetadataStore, getFS func() *webdav.MovistarFS, interval time.Duration) {
 	timer := time.NewTimer(interval)
@@ -464,6 +566,9 @@ func runDeltaSync(ctx context.Context, client *sapi.Client, isRunning func() boo
 						if getFS != nil {
 							if fs := getFS(); fs != nil {
 								fs.RecordSyncTime(time.Now())
+								// Si la sincronización del arranque falló, los vacíos no se
+								// cargaron (BootstrapLoad necesita los metadatos): se hace ahora.
+								fs.BootstrapEmptyFilesIfPending()
 								if changed > 0 {
 									fs.InvalidateCache(0)
 								}
@@ -488,4 +593,14 @@ func maskDBPath(p string) string {
 		return filepath.Join(dir, fmt.Sprintf("metadata_%s.db", logger.Mask(phone)))
 	}
 	return p
+}
+
+// webProvider normaliza WEB_PROVIDER: "o2" o "movistar"; cualquier otro valor
+// (también vacío) devuelve "" y se mantiene el proveedor guardado en la cuenta.
+func webProvider(v string) string {
+	switch p := strings.ToLower(strings.TrimSpace(v)); p {
+	case "o2", "movistar":
+		return p
+	}
+	return ""
 }

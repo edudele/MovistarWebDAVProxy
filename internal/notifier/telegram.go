@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,17 +23,57 @@ type TelegramNotifier struct {
 	client   *http.Client
 	mu       sync.Mutex
 
-	lastNotificationAt   time.Time
-	lastSessionExpiredAt time.Time
-	lastError            string
+	lastNotificationAt time.Time
+	//lastSessionExpiredAt time.Time
+	lastAlerts map[string]time.Time // <--- CAMBIADO (antes lastSessionExpiredAt)
+	lastError  string
+}
+
+// sendRetryDelay: espera antes de reintentar un envío que falló por la red.
+var sendRetryDelay = 3 * time.Second
+
+// apiBase es la API de Telegram (variable para los tests).
+var apiBase = "https://api.telegram.org"
+
+// Default es la instancia global compartida por toda la aplicación.
+var Default *TelegramNotifier
+
+func init() {
+	Default = &TelegramNotifier{
+		botToken:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		chatID:     strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		client:     newClient(10 * time.Second),
+		lastAlerts: make(map[string]time.Time),
+	}
 }
 
 func NewTelegramNotifier(botToken, chatID string) *TelegramNotifier {
-	return &TelegramNotifier{
-		botToken: strings.TrimSpace(botToken),
-		chatID:   strings.TrimSpace(chatID),
-		client:   &http.Client{Timeout: 10 * time.Second},
+	token := strings.TrimSpace(botToken)
+	chat := strings.TrimSpace(chatID)
+
+	// cuando no tiene valor, buscamos en las variables del entorno
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	}
+	if chat == "" {
+		chat = strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID"))
+	}
+
+	// actualizamos si precisa
+	if Default != nil {
+		if token != "" && chat != "" {
+			Default.UpdateCredentials(token, chat)
+		}
+		return Default
+	}
+
+	Default = &TelegramNotifier{
+		botToken:   token,
+		chatID:     chat,
+		client:     newClient(10 * time.Second),
+		lastAlerts: make(map[string]time.Time),
+	}
+	return Default
 }
 
 func (t *TelegramNotifier) IsConfigured() bool {
@@ -41,10 +83,22 @@ func (t *TelegramNotifier) IsConfigured() bool {
 }
 
 func (t *TelegramNotifier) UpdateCredentials(botToken, chatID string) {
+	token := strings.TrimSpace(botToken)
+	chat := strings.TrimSpace(chatID)
+
+	// Permite que las notificaciones y alertas sigan funcionando con la cuenta desvinculada
+	// Si se limpian las credenciales en la web, volver a las variables de entorno del Docker si existen
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
+	}
+	if chat == "" {
+		chat = strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID"))
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.botToken = strings.TrimSpace(botToken)
-	t.chatID = strings.TrimSpace(chatID)
+	t.botToken = token
+	t.chatID = chat
 }
 
 func (t *TelegramNotifier) Status() (bool, string, string) {
@@ -72,7 +126,23 @@ func sanitizeTransportError(err error, token string) string {
 	return msg
 }
 
-func (t *TelegramNotifier) SendMessage(text string) error {
+// SendMessage envía texto tal cual (sin formato).
+func (t *TelegramNotifier) SendMessage(text string) error { return t.send(text, false) }
+
+// sendHTML envía con formato HTML de Telegram: el texto dinámico tiene que ir
+// escapado (html.EscapeString), si no Telegram rechaza el mensaje.
+func (t *TelegramNotifier) sendHTML(text string) error { return t.send(text, true) }
+
+// sendHTMLWith es sendHTML con campos extra en la petición (p. ej. reply_markup).
+func (t *TelegramNotifier) sendHTMLWith(text string, extra map[string]interface{}) error {
+	return t.sendExtra(text, true, extra)
+}
+
+func (t *TelegramNotifier) send(text string, asHTML bool) error {
+	return t.sendExtra(text, asHTML, nil)
+}
+
+func (t *TelegramNotifier) sendExtra(text string, asHTML bool, extra map[string]interface{}) error {
 	t.mu.Lock()
 	token := t.botToken
 	chatID := t.chatID
@@ -89,20 +159,35 @@ func (t *TelegramNotifier) SendMessage(text string) error {
 			"is_disabled": true,
 		},
 	}
+	if asHTML {
+		payload["parse_mode"] = "HTML"
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 
-	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
-	req, err := http.NewRequest("POST", apiURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return fmt.Errorf("error preparando petición a Telegram")
+	apiURL := fmt.Sprintf("%s/bot%s/sendMessage", apiBase, token)
+	post := func() (*http.Response, error) {
+		req, err := http.NewRequest("POST", apiURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return t.client.Do(req)
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := t.client.Do(req)
+	resp, err := post()
+	if err != nil {
+		// Un fallo de red suele ser una conexión que quedó en la red anterior: se
+		// reintenta una vez con conexiones nuevas.
+		transport.CloseIdleConnections()
+		time.Sleep(sendRetryDelay)
+		resp, err = post()
+	}
 	if err != nil {
 		safeErr := sanitizeTransportError(err, token)
 		t.mu.Lock()
@@ -135,11 +220,15 @@ func (t *TelegramNotifier) SendMessage(text string) error {
 
 func (t *TelegramNotifier) SendSessionExpiredAlert(provider, phone, details string) error {
 	t.mu.Lock()
-	if !t.lastSessionExpiredAt.IsZero() && time.Since(t.lastSessionExpiredAt) < time.Hour {
+	if t.lastAlerts == nil {
+		t.lastAlerts = make(map[string]time.Time)
+	}
+	key := "session_expired_" + phone
+	if lastTime, exists := t.lastAlerts[key]; exists && time.Since(lastTime) < time.Hour {
 		t.mu.Unlock()
 		return nil
 	}
-	t.lastSessionExpiredAt = time.Now()
+	t.lastAlerts[key] = time.Now()
 	t.mu.Unlock()
 
 	providerName := "Movistar Cloud"
@@ -148,58 +237,14 @@ func (t *TelegramNotifier) SendSessionExpiredAlert(provider, phone, details stri
 	}
 
 	msg := fmt.Sprintf(
-		"⚠️ *Sesión de %s caducada*\n\n"+
-			"El Proxy WebDAV no puede acceder a tus archivos porque la sesión para la línea *%s* ha expirado.\n\n"+
+		"⚠️ <b>Sesión de %s caducada</b>\n\n"+
+			"El Proxy WebDAV no puede acceder a tus archivos porque la sesión para la línea <b>%s</b> ha expirado.\n\n"+
 			"Detalle: %s\n"+
 			"Hora: %s\n\n"+
-			"El proxy intentará recuperar la sesión automáticamente y te avisará si lo consigue. "+
-			"Si no recibes ese aviso, abre el panel Web para revincular tu dispositivo.",
-		providerName, logger.Mask(phone), details, time.Now().Format("2006-01-02 15:04:05"),
+			"Por favor, abre el panel Web para revincular tu dispositivo.",
+		html.EscapeString(providerName), html.EscapeString(logger.Mask(phone)), html.EscapeString(details), time.Now().Format("2006-01-02 15:04:05"),
 	)
-	return t.SendMessage(msg)
-}
-
-// SendSessionExpiringAlert avisa de que la sesión web está a punto de caducar. La
-// deduplicación (un aviso por caducidad) la hace quien llama.
-func (t *TelegramNotifier) SendSessionExpiringAlert(provider string, expires time.Time, left time.Duration, autoRenewal bool) error {
-	providerName := "Movistar Cloud"
-	if strings.EqualFold(provider, "o2") {
-		providerName = "O2 Cloud"
-	}
-	action := "No hay renovación automática: abre el panel Web, entra en la pantalla de inicio de sesión, " +
-		"pulsa «Cerrar sesión y volver a entrar» e inicia sesión de nuevo (con la casilla «recordarme» marcada) " +
-		"antes de esa hora para que el servicio no se corte."
-	if autoRenewal {
-		action = "La renovación automática estaba activa pero no ha conseguido una sesión nueva. " +
-			"Abre el panel Web y vuelve a iniciar sesión para evitar el corte."
-	}
-	msg := fmt.Sprintf(
-		"⏳ *Sesión de %s a punto de caducar*\n\n"+
-			"La sesión web del Proxy WebDAV caduca a las *%s* (en %s).\n\n"+
-			"%s",
-		providerName, expires.Local().Format("02/01 15:04"), left.Round(time.Minute), action,
-	)
-	return t.SendMessage(msg)
-}
-
-func (t *TelegramNotifier) SendSessionRecoveredAlert(provider, phone string, downtime time.Duration) error {
-	t.mu.Lock()
-	// Permitir que un nuevo incidente vuelva a notificarse de inmediato.
-	t.lastSessionExpiredAt = time.Time{}
-	t.mu.Unlock()
-
-	providerName := "Movistar Cloud"
-	if strings.EqualFold(provider, "o2") {
-		providerName = "O2 Cloud"
-	}
-	msg := fmt.Sprintf(
-		"✅ *Sesión de %s recuperada*\n\n"+
-			"El Proxy WebDAV ha recuperado automáticamente la sesión de la línea *%s* sin necesidad de revincular.\n\n"+
-			"Tiempo sin servicio: %s\n"+
-			"Hora: %s",
-		providerName, logger.Mask(phone), downtime.Round(time.Second), time.Now().Format("2006-01-02 15:04:05"),
-	)
-	return t.SendMessage(msg)
+	return t.sendHTML(msg)
 }
 
 func (t *TelegramNotifier) SendTestAlert(provider string) error {
@@ -209,9 +254,73 @@ func (t *TelegramNotifier) SendTestAlert(provider string) error {
 	}
 
 	msg := fmt.Sprintf(
-		"🔔 *Notificaciones WebDAV de %s activas*\n\n"+
+		"🔔 <b>Notificaciones WebDAV de %s activas</b>\n\n"+
 			"El Gateway WebDAV está conectado con Telegram y listo para avisarte ante cualquier evento o expiración de sesión.",
-		providerName,
+		html.EscapeString(providerName),
 	)
-	return t.SendMessage(msg)
+	return t.sendHTML(msg)
+}
+
+// Para que se use de forma global
+// Send envía un mensaje directo usando el notificador global.
+func Send(text string) error {
+	if Default == nil || !Default.IsConfigured() {
+		return nil
+	}
+	return Default.SendMessage(text)
+}
+
+// Alert envía una alerta genérica con control antispam de 1 hora por cada alertKey.
+// Si alertKey es "", se envía siempre sin esperar.
+func Alert(alertKey, icon, title, description, details string) error {
+	if Default == nil || !Default.IsConfigured() {
+		return nil
+	}
+	return Default.SendAlert(alertKey, icon, title, description, details)
+}
+
+func (t *TelegramNotifier) SendAlert(alertKey, icon, title, description, details string) error {
+	t.mu.Lock()
+	if t.lastAlerts == nil {
+		t.lastAlerts = make(map[string]time.Time)
+	}
+	if alertKey != "" {
+		if lastTime, exists := t.lastAlerts[alertKey]; exists && time.Since(lastTime) < time.Hour {
+			t.mu.Unlock()
+			return nil
+		}
+		t.lastAlerts[alertKey] = time.Now()
+	}
+	t.mu.Unlock()
+
+	// Construir el mensaje dinámicamente
+	if strings.TrimSpace(icon) == "" {
+		icon = "⚠️"
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("%s <b>%s</b>\n\n", icon, html.EscapeString(title)))
+	sb.WriteString(fmt.Sprintf("%s\n\n", html.EscapeString(description)))
+
+	if details != "" {
+		sb.WriteString(fmt.Sprintf("Detalle: %s\n", html.EscapeString(details)))
+	}
+	sb.WriteString(fmt.Sprintf("Hora: %s", time.Now().Format("2006-01-02 15:04:05")))
+
+	return t.sendHTML(sb.String())
+}
+
+// Credentials devuelve el token y chatID activos actualmente en memoria.
+func (t *TelegramNotifier) Credentials() (string, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.botToken, t.chatID
+}
+
+// SendTestWith manda el mensaje de prueba con unas credenciales concretas sin
+// cambiar las activas (probar no debe dejar puesto lo que no se ha guardado).
+func SendTestWith(botToken, chatID, provider string) error {
+	t := &TelegramNotifier{botToken: strings.TrimSpace(botToken), chatID: strings.TrimSpace(chatID),
+		client: newClient(10 * time.Second), lastAlerts: map[string]time.Time{}}
+	return t.SendTestAlert(provider)
 }

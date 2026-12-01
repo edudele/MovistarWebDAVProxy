@@ -1,15 +1,19 @@
-// Package webclient accede a Movistar Cloud igual que la web oficial: un Chromium
-// con la sesión del usuario ejecuta las llamadas a SAPI dentro de micloud.movistar.es.
+// Package webclient accede a Movistar Cloud (u O2 Cloud) igual que la web oficial:
+// un Chromium con la sesión del usuario ejecuta las llamadas a SAPI dentro de la web.
 package webclient
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/storage"
 	"github.com/chromedp/chromedp"
 )
 
@@ -19,8 +23,9 @@ import (
 type LoginView struct {
 	tab      func() (context.Context, error) // pestaña chromedp actual
 	LoggedIn func() bool                     // opcional: estado de la sesión para mostrarlo en la página
-	Reset    func() error                    // opcional: descarta la sesión y vuelve a la pantalla de acceso
 	mu       sync.Mutex                      // serializa la entrada para no mezclar eventos
+	// alwaysLogin: la pestaña ya se abre en el inicio de sesión (inicio aparte); no se la lleva a /login.
+	alwaysLogin bool
 }
 
 // NewLoginView crea la vista sobre una pestaña fija.
@@ -35,25 +40,7 @@ func (v *LoginView) Handler(prefix string) http.Handler {
 	mux.HandleFunc(prefix+"screen.jpg", v.serveScreen)
 	mux.HandleFunc(prefix+"input", v.serveInput)
 	mux.HandleFunc(prefix+"status", v.serveStatus)
-	mux.HandleFunc(prefix+"reset", v.serveReset)
 	return mux
-}
-
-// serveReset descarta la sesión del navegador y vuelve a la pantalla de acceso.
-func (v *LoginView) serveReset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST", http.StatusMethodNotAllowed)
-		return
-	}
-	if v.Reset == nil {
-		http.Error(w, "no disponible", http.StatusNotImplemented)
-		return
-	}
-	if err := v.Reset(); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (v *LoginView) serveScreen(w http.ResponseWriter, r *http.Request) {
@@ -156,8 +143,52 @@ func (v *LoginView) serveStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (v *LoginView) serveIndex(w http.ResponseWriter, r *http.Request) {
+	v.openLoginPage()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(loginHTML))
+	_, _ = w.Write([]byte(strings.Replace(loginHTML, "{{PORTAL}}", portalName, 1)))
+}
+
+// openLoginPage lleva la pestaña a la página de inicio de sesión si no hay sesión
+// y no se está ya en ella (o en el login de Telefónica). La portada de la web, sin
+// sesión válida, puede quedarse cargando (logo girando) sin enseñar el login: no
+// basta con navegar, también guarda estado en el almacenamiento del sitio, así que
+// se borra todo lo de la web. Solo aquí, cuando el usuario abre la vista para
+// entrar: la renovación automática nunca borra la PLC.
+func (v *LoginView) openLoginPage() {
+	if v.alwaysLogin || v.LoggedIn == nil || v.LoggedIn() {
+		return
+	}
+	tab, err := v.tab()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(tab, 20*time.Second)
+	defer cancel()
+	href, err := chromedp.Run(ctx, chromedp.Evaluate[string]("location.href"))
+	if err != nil || onLoginPage(href) {
+		return
+	}
+	_, _ = chromedp.Call(ctx, storage.ClearDataForOrigin, storage.ClearDataForOriginParams{Origin: PortalURL, StorageTypes: "all"})
+	_ = chromedp.Do(ctx, chromedp.Navigate(PortalURL+"/login"))
+}
+
+// onLoginPage indica si la pestaña ya está en el inicio de sesión: la página /login
+// o el acceso de Telefónica (Movistar). Con O2 se trata como inicio de sesión
+// cualquier página http(s) fuera de la web del portal, porque no se conoce de
+// antemano a qué dominio de acceso redirige y no hay que sacar de él al usuario.
+func onLoginPage(href string) bool {
+	if strings.Contains(href, "/login") || strings.Contains(href, "t3.movistar.es") || strings.Contains(href, "telefonica.es") {
+		return true
+	}
+	if PortalURL != o2Portal {
+		return false
+	}
+	u, err := url.Parse(href)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	portal, _ := url.Parse(PortalURL)
+	return u.Host != portal.Host
 }
 
 const loginHTML = `<!doctype html>
@@ -176,15 +207,14 @@ button{padding:8px 12px;border:1px solid var(--line);border-radius:6px;backgroun
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 #st{font-weight:600}#st.ok{color:var(--ok)}
 </style></head><body><main>
-<h1>Inicio de sesión en Movistar Cloud</h1>
+<h1>Inicio de sesión en {{PORTAL}}</h1>
 <p>Haz clic en la imagen para enfocar un campo, escribe abajo y pulsa Enviar. Estado: <span id="st">esperando…</span></p>
-<p>Para que la sesión se renueve sola hay que entrar con la casilla «recordarme» marcada; el servidor la marca automáticamente cuando aparece (compruébalo en la imagen).</p>
+<p>Para que la sesión se renueve sola hay que entrar con la casilla «recordarme» / «No cerrar sesión» marcada; el servidor la marca automáticamente cuando aparece (compruébalo en la imagen).</p>
 <img id="screen" alt="Pantalla del navegador del servidor">
 <div class="bar">
 <input id="txt" placeholder="Texto para el campo enfocado (teléfono, código SMS…)" autocomplete="off">
 <button class="primary" id="send">Enviar texto</button>
 <button data-key="Backspace">⌫</button><button data-key="Tab">Tab</button><button data-key="Enter">Intro</button>
-<button id="reset" title="Descarta la sesión actual y vuelve a la pantalla de acceso">Cerrar sesión y volver a entrar</button>
 </div></main>
 <script>
 const img=document.getElementById('screen'),st=document.getElementById('st'),txt=document.getElementById('txt');
@@ -197,6 +227,5 @@ img.addEventListener('wheel',e=>{e.preventDefault();post({kind:'wheel',...pos(e)
 document.getElementById('send').onclick=()=>{if(txt.value){post({kind:'text',text:txt.value}).then(refresh);txt.value=''}};
 txt.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();document.getElementById('send').click()}});
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>post({kind:'key',key:b.dataset.key}).then(refresh));
-document.getElementById('reset').onclick=()=>{if(confirm('Se descartará la sesión actual y el servicio quedará sin acceso hasta que vuelvas a iniciar sesión. ¿Continuar?')){fetch('reset',{method:'POST'}).then(r=>{st.textContent=r.ok?'esperando…':'error al reiniciar';st.className='';refresh()})}};
 setInterval(()=>fetch('status').then(r=>r.json()).then(s=>{if(s.loggedIn){st.textContent='sesión iniciada ✔';st.className='ok'}}),3000);
 </script></body></html>`

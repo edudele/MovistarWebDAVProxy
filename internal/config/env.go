@@ -15,17 +15,16 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"movistar-webdav-proxy/internal/logger"
 )
 
 const (
-	Version          = "v2.5.2"
 	encryptedPrefix  = "enc:v1:"
 	tokensEncryptEnv = "TOKENS_ENCRYPTION_KEY"
 )
 
 var (
+	// Version se inyecta en tiempo de compilación mediante -ldflags "-X movistar-webdav-proxy/internal/config.Version=..."
+	Version        = "v2.7.3"
 	TokensDir      = "/app/tokens"
 	fileLock       sync.Mutex
 	phoneNonDigits = regexp.MustCompile(`[^\d]`)
@@ -70,9 +69,16 @@ func WebSessionEnabled() bool {
 }
 
 // TransferLimits devuelve las descargas y subidas simultáneas (WEBDAV_MAX_DOWNLOADS,
-// WEBDAV_MAX_UPLOADS). Por defecto 4 descargas y 2 subidas para ambos modos (la web sube de 2 en 2).
+// WEBDAV_MAX_UPLOADS). Por defecto 4 descargas y 2 subidas (la web sube de 2 en 2),
+// salvo donde el proxy habla como el cliente oficial (OfficialClient, perfil
+// desktop): 1 y 1, como la app, que transfiere de una en una y no baja
+// mientras sube (medido el 19/11/2026: 3 × 1 GB por una sola conexión con
+// upload.*, y la bajada pendiente, después).
 func TransferLimits(webMode bool) (downloads, uploads int) {
 	downloads, uploads = 4, 2
+	if !webMode && OfficialClient() {
+		downloads, uploads = 1, 1
+	}
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WEBDAV_MAX_DOWNLOADS"))); err == nil && n > 0 {
 		downloads = n
 	}
@@ -83,7 +89,8 @@ func TransferLimits(webMode bool) (downloads, uploads int) {
 }
 
 // GetSyncInterval returns the metadata delta sync interval configured via SYNC_INTERVAL_SEC.
-// Default: 60s, minimum: 15s.
+// Default: 300s in the desktop profile (the official Windows client asks for
+// profile/changes every 5 minutes), 60s otherwise; minimum: 15s.
 func GetSyncInterval() time.Duration {
 	if env := strings.TrimSpace(os.Getenv("SYNC_INTERVAL_SEC")); env != "" {
 		if sec, err := strconv.Atoi(env); err == nil {
@@ -92,6 +99,9 @@ func GetSyncInterval() time.Duration {
 			}
 			return time.Duration(sec) * time.Second
 		}
+	}
+	if IsDesktopProfile() {
+		return 300 * time.Second
 	}
 	return 60 * time.Second
 }
@@ -338,16 +348,11 @@ func SaveAccountConfig(cfg AccountConfig) error {
 	fileLock.Lock()
 	defer fileLock.Unlock()
 
-	// Un valor de Telegram mal formado NO debe impedir guardar los tokens
-	// OAuth: con rotación de refresh_token, no persistirlos supone perder la
-	// vinculación en el siguiente reinicio. Se descarta solo el campo inválido.
 	if !ValidateBotToken(cfg.TelegramBotToken) {
-		logger.Log("[Config] ⚠️ Token de Telegram con formato inválido: se omite al guardar (los tokens de la cuenta sí se guardan).")
-		cfg.TelegramBotToken = ""
+		return fmt.Errorf("formato de token de Telegram inválido")
 	}
 	if !ValidateChatID(cfg.TelegramChatID) {
-		logger.Log("[Config] ⚠️ Chat ID de Telegram con formato inválido: se omite al guardar (los tokens de la cuenta sí se guardan).")
-		cfg.TelegramChatID = ""
+		return fmt.Errorf("formato de Chat ID de Telegram inválido")
 	}
 
 	if err := os.MkdirAll(TokensDir, 0700); err != nil {
@@ -439,8 +444,7 @@ func SaveAccountConfig(cfg AccountConfig) error {
 	}
 
 	tmpPath := fmt.Sprintf("%s.tmp.%d", target, os.Getpid())
-	if err := writeFileSync(tmpPath, []byte(content), 0600); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := os.WriteFile(tmpPath, []byte(content), 0600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
@@ -454,43 +458,12 @@ func SaveAccountConfig(cfg AccountConfig) error {
 		}
 	}
 
-	syncDir(TokensDir)
-
 	// Si guardamos en account_<phone>.env, eliminar el .env duplicado legacy para mantener un único fichero por cuenta
 	if phoneClean != "" {
 		_ = os.Remove(filepath.Join(TokensDir, ".env"))
 	}
 
 	return nil
-}
-
-// writeFileSync escribe y hace fsync antes de cerrar, para que un corte de
-// luz o un "docker kill" justo tras rotar el refresh_token no deje el fichero
-// vacío o con el token anterior.
-func writeFileSync(path string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
-}
-
-// syncDir persiste la entrada de directorio tras un rename (best effort).
-func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
 }
 
 func DeleteAccountConfig(phone string) error {
@@ -522,3 +495,13 @@ func DeleteAccountConfig(phone string) error {
 	}
 	return nil
 }
+
+// EncryptSecret cifra un secreto para guardarlo en disco con TOKENS_ENCRYPTION_KEY
+// (si no está definida, se guarda tal cual). DecryptSecret lo recupera.
+func EncryptSecret(plain string) (string, error) { return encryptValueIfNeeded(plain) }
+
+// DecryptSecret recupera un secreto guardado con EncryptSecret.
+func DecryptSecret(val string) string { return decryptValueIfNeeded(val) }
+
+// SecretsEncrypted indica si los secretos en disco van cifrados (TOKENS_ENCRYPTION_KEY).
+func SecretsEncrypted() bool { _, ok := getEncryptionKey(); return ok }

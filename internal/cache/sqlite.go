@@ -30,6 +30,7 @@ type MetadataStore struct {
 	cleanerMu           sync.RWMutex
 	tombstoneCleaner    func(path string)
 	hasTombstonesFilter func() bool
+	nameFolding         atomic.Pointer[func() bool] // buscar nombres sin distinguir mayúsculas (SetNameFolding)
 	rootFolderID        atomic.Int64
 }
 
@@ -181,6 +182,7 @@ func (s *MetadataStore) initSchema() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_folders_parent_name ON folders (parent_id, name COLLATE NOCASE);
+	CREATE INDEX IF NOT EXISTS idx_folders_parent_name_bin ON folders (parent_id, name COLLATE BINARY);
 	CREATE INDEX IF NOT EXISTS idx_folders_magic ON folders (magic);
 
 	CREATE TABLE IF NOT EXISTS media (
@@ -195,6 +197,7 @@ func (s *MetadataStore) initSchema() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_media_folder_name ON media (folder_id, name COLLATE NOCASE);
+	CREATE INDEX IF NOT EXISTS idx_media_folder_name_bin ON media (folder_id, name COLLATE BINARY);
 
 	CREATE TABLE IF NOT EXISTS virtual_empty_files (
 		folder_id INTEGER NOT NULL,
@@ -204,6 +207,14 @@ func (s *MetadataStore) initSchema() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_virtual_empty_folder ON virtual_empty_files (folder_id);
+
+	-- Contenido de archivos diminutos (p. ej. las fichas de 54 B del chunker de
+	-- rclone), por ID y etag: listar en frío no tiene que descargarlos uno a uno.
+	CREATE TABLE IF NOT EXISTS tiny_content (
+		id TEXT PRIMARY KEY,
+		etag TEXT NOT NULL,
+		content BLOB NOT NULL
+	);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -399,6 +410,20 @@ func (s *MetadataStore) GetFolderPath(folderID int64) (string, error) {
 	return "/" + strings.Join(segments, "/"), nil
 }
 
+// SetNameFolding indica cómo buscar por nombre: fold() == true, sin distinguir
+// mayúsculas; si no, nombres exactos (por defecto). La capa WebDAV lo fija según la
+// cuenta (config.CaseInsensitiveNames).
+func (s *MetadataStore) SetNameFolding(fold func() bool) {
+	s.nameFolding.Store(&fold)
+}
+
+func (s *MetadataStore) nameCollation() string {
+	if f := s.nameFolding.Load(); f != nil && *f != nil && (*f)() {
+		return "NOCASE"
+	}
+	return "BINARY"
+}
+
 // GetFolderByParentAndName retrieves a folder by parent ID and name (case-insensitive).
 // Includes Synology HyperBackup .hbk tolerance: if name has .hbk suffix, searches without it,
 // and if name has no .hbk suffix, searches with .hbk appended.
@@ -415,10 +440,12 @@ func (s *MetadataStore) GetFolderByParentAndName(parentID int64, name string) (*
 	query := `
 		SELECT id, name, parent_id, magic, offline, creation_date, modification_date
 		FROM folders
-		WHERE parent_id = ? AND name = ? COLLATE NOCASE
+		WHERE parent_id = ? AND name = ? COLLATE ` + s.nameCollation() + `
+		ORDER BY CASE WHEN name = ? COLLATE BINARY THEN 0 ELSE 1 END
 		LIMIT 1
 	`
-	row := s.db.QueryRow(query, parentID, name)
+	// O2 distingue mayúsculas: primero la carpeta con el nombre exacto.
+	row := s.db.QueryRow(query, parentID, name, name)
 	f, err := scanFolder(row.Scan)
 	if err == nil {
 		return f, nil
@@ -436,7 +463,7 @@ func (s *MetadataStore) GetFolderByParentAndName(parentID int64, name string) (*
 		altName = name + ".hbk"
 	}
 
-	row = s.db.QueryRow(query, parentID, altName)
+	row = s.db.QueryRow(query, parentID, altName, altName)
 	f, err = scanFolder(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -529,10 +556,12 @@ func (s *MetadataStore) GetMediaByFolderAndName(folderID int64, name string) (*s
 	query := `
 		SELECT id, name, size, url, etag, folder_id, creation_date, modification_date
 		FROM media
-		WHERE folder_id = ? AND name = ? COLLATE NOCASE
-		ORDER BY modification_date DESC, id DESC
+		WHERE folder_id = ? AND name = ? COLLATE ` + s.nameCollation() + `
+		ORDER BY CASE WHEN name = ? COLLATE BINARY THEN 0 ELSE 1 END, modification_date DESC, id DESC
 	`
-	rows, err := s.db.Query(query, folderID, name)
+	// O2 distingue mayúsculas ("A.txt" y "a.txt" son archivos distintos): manda el
+	// nombre exacto; otro con distintas mayúsculas solo sirve si no hay exacto.
+	rows, err := s.db.Query(query, folderID, name, name)
 	if err != nil {
 		return nil, fmt.Errorf("query media %q in folder %d: %w", name, folderID, err)
 	}
@@ -549,13 +578,15 @@ func (s *MetadataStore) GetMediaByFolderAndName(folderID int64, name string) (*s
 	if len(items) == 0 {
 		return nil, nil
 	}
-	if len(items) > 1 {
-		var ids []string
-		for _, itm := range items {
-			ids = append(ids, itm.ID)
+	var sameName []string
+	for _, itm := range items {
+		if itm.Name == items[0].Name {
+			sameName = append(sameName, itm.ID)
 		}
+	}
+	if len(sameName) > 1 {
 		logger.Log("[Metadata] ⚠️ Nombres duplicados detectados para '%s' en carpeta %d: IDs %v. Seleccionando el más reciente (%s, ID: %s)",
-			name, folderID, ids, items[0].ModificationDate, items[0].ID)
+			items[0].Name, folderID, sameName, items[0].ModificationDate, items[0].ID)
 	}
 	res := items[0]
 	return &res, nil
@@ -571,7 +602,7 @@ func (s *MetadataStore) ListMediaInFolder(folderID int64) ([]sapi.MediaItem, err
 		SELECT id, name, size, url, etag, folder_id, creation_date, modification_date
 		FROM media
 		WHERE folder_id = ?
-		ORDER BY name COLLATE NOCASE ASC, modification_date DESC, id DESC
+		ORDER BY name COLLATE NOCASE ASC, name COLLATE BINARY ASC, modification_date DESC, id DESC
 	`
 	rows, err := s.db.Query(query, folderID)
 	if err != nil {
@@ -580,7 +611,7 @@ func (s *MetadataStore) ListMediaInFolder(folderID int64) ([]sapi.MediaItem, err
 	defer rows.Close()
 
 	items := make([]sapi.MediaItem, 0)
-	var lastLower string
+	var lastName string
 	var currentGroup []sapi.MediaItem
 
 	flushGroup := func() {
@@ -604,10 +635,11 @@ func (s *MetadataStore) ListMediaInFolder(folderID int64) ([]sapi.MediaItem, err
 		if err != nil {
 			return nil, fmt.Errorf("scan media row in folder %d: %w", folderID, err)
 		}
-		low := strings.ToLower(m.Name)
-		if low != lastLower {
+		// Solo son duplicados los del mismo nombre exacto: "A.txt" y "a.txt" son
+		// dos archivos en O2 y se listan los dos.
+		if m.Name != lastName {
 			flushGroup()
-			lastLower = low
+			lastName = m.Name
 		}
 		currentGroup = append(currentGroup, *m)
 	}
@@ -626,7 +658,7 @@ func (s *MetadataStore) GetDuplicateMediaInFolder(folderID int64, name string) (
 	query := `
 		SELECT id, name, size, url, etag, folder_id, creation_date, modification_date
 		FROM media
-		WHERE folder_id = ? AND name = ? COLLATE NOCASE
+		WHERE folder_id = ? AND name = ? COLLATE BINARY
 		ORDER BY modification_date DESC, id DESC
 	`
 	rows, err := s.db.Query(query, folderID, strings.TrimSpace(name))
@@ -644,6 +676,38 @@ func (s *MetadataStore) GetDuplicateMediaInFolder(folderID int64, name string) (
 		items = append(items, *m)
 	}
 	return items, rows.Err()
+}
+
+// ListGalleryMedia returns all media items with folder_id = 0 without dropping
+// duplicate filenames, ordered deterministically by name and numeric ID.
+func (s *MetadataStore) ListGalleryMedia() ([]sapi.MediaItem, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	query := `
+		SELECT id, name, size, url, etag, folder_id, creation_date, modification_date
+		FROM media
+		WHERE folder_id = 0
+		ORDER BY name COLLATE NOCASE ASC, CAST(id AS INTEGER) ASC, id ASC
+	`
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, fmt.Errorf("list gallery media: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]sapi.MediaItem, 0)
+	for rows.Next() {
+		m, err := scanMedia(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("scan gallery media row: %w", err)
+		}
+		items = append(items, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("gallery media rows error: %w", err)
+	}
+	return items, nil
 }
 
 // --- Write-Through / Mutation APIs ---
@@ -876,6 +940,11 @@ func (s *MetadataStore) UpsertMediaBatch(items []sapi.MediaItem) error {
 		); err != nil {
 			return fmt.Errorf("exec upsert media %s: %w", item.ID, err)
 		}
+		// Contenido diminuto guardado de otra versión (o de una subida, que llega sin
+		// etag): ya no vale.
+		if _, err := tx.Exec("DELETE FROM tiny_content WHERE id = ? AND (? = '' OR etag != ?)", item.ID, item.ETag, item.ETag); err != nil {
+			return fmt.Errorf("invalidate tiny content %s: %w", item.ID, err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -893,7 +962,37 @@ func (s *MetadataStore) DeleteMedia(id string) error {
 	defer s.writeMu.Unlock()
 
 	_, err := s.db.Exec("DELETE FROM media WHERE id = ?", id)
+	_, _ = s.db.Exec("DELETE FROM tiny_content WHERE id = ?", id)
 	return err
+}
+
+// TinyContentMax es el tamaño máximo de los archivos cuyo contenido se guarda.
+const TinyContentMax = 4096
+
+// GetTinyContent devuelve el contenido guardado de un archivo diminuto si sigue
+// siendo la misma versión (mismo etag y tamaño).
+func (s *MetadataStore) GetTinyContent(id, etag string, size int64) ([]byte, bool) {
+	if s == nil || s.db == nil || id == "" || etag == "" || size <= 0 || size > TinyContentMax {
+		return nil, false
+	}
+	var b []byte
+	if err := s.db.QueryRow("SELECT content FROM tiny_content WHERE id = ? AND etag = ?", id, etag).Scan(&b); err != nil {
+		return nil, false
+	}
+	if int64(len(b)) != size {
+		return nil, false
+	}
+	return b, true
+}
+
+// PutTinyContent guarda el contenido de un archivo diminuto ya leído entero.
+func (s *MetadataStore) PutTinyContent(id, etag string, content []byte) {
+	if s == nil || s.db == nil || id == "" || etag == "" || len(content) == 0 || len(content) > TinyContentMax {
+		return
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, _ = s.db.Exec("INSERT INTO tiny_content (id, etag, content) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET etag = excluded.etag, content = excluded.content", id, etag, content)
 }
 
 // DeleteMediaByFolderAndName deletes a media item by its folder ID and name (case-insensitive).
@@ -1422,4 +1521,37 @@ func (s *MetadataStore) filterMissing(ids []int64, table string) []int64 {
 		}
 	}
 	return out
+}
+
+// ListTinyMissing devuelve hasta limit archivos diminutos (1..TinyContentMax bytes,
+// con etag) cuyo contenido aún no está guardado.
+func (s *MetadataStore) ListTinyMissing(limit int) ([]sapi.MediaItem, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT m.id, m.name, m.size, m.url, m.etag, m.folder_id FROM media m
+		LEFT JOIN tiny_content t ON t.id = m.id AND t.etag = m.etag
+		WHERE m.size > 0 AND m.size <= ? AND m.etag != '' AND t.id IS NULL
+		LIMIT ?`, TinyContentMax, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []sapi.MediaItem
+	for rows.Next() {
+		var it sapi.MediaItem
+		if err := rows.Scan(&it.ID, &it.Name, &it.Size, &it.URL, &it.ETag, &it.FolderID); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// CountFolders devuelve cuántas carpetas de la cuenta conoce la caché (Movistar
+// limita el total; ver el comando /carpetas del bot).
+func (s *MetadataStore) CountFolders() (int, error) {
+	var n int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM folders").Scan(&n)
+	return n, err
 }

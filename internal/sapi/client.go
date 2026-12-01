@@ -256,6 +256,7 @@ func (m *MediaItem) UnmarshalJSON(data []byte) error {
 	if m.ModificationDate == "" && aux.Date != "" {
 		m.ModificationDate = aux.Date
 	}
+	m.Name = fromCloudName(m.Name)
 	return nil
 }
 
@@ -270,27 +271,20 @@ type Client struct {
 	rootFolderID     int64
 	sessionExpired   bool
 	refreshTransient bool
-	// expiryNotified evita repetir la alerta de sesión caducada mientras dura
-	// el mismo incidente y permite avisar cuando la sesión se recupera sola.
-	expiryNotified bool
-	expiredSince   time.Time
-
-	OnSessionExpired   func(err error)
-	OnSessionRecovered func(downtime time.Duration)
-
-	// Dependencias sustituibles en tests. En producción apuntan a las
-	// implementaciones reales de auth/config.
-	refreshTokenFn func(refreshToken, provider string) (*auth.OAuthTokens, error)
-	sapiLoginFn    func(client *http.Client, sapiBaseURL, accessToken, refreshToken, deviceID, deviceName string, lastRefreshDate int64, expiresIn string) auth.SAPILoginResult
-	persistFn      func(cfg config.AccountConfig) error
-	loadFn         func(phone string) config.AccountConfig
-	sleepFn        func(d time.Duration)
+	// Fallos de login/oauth en el perfil desktop (ver desktopLoginFailed).
+	loginFailures     int
+	loginFailingSince time.Time
+	loginRetryAt      time.Time
+	OnSessionExpired  func(err error)
 
 	// web, si no es nil, sustituye la autenticación del cliente de escritorio por
 	// la sesión de la web (ver EnableWebSession).
 	web WebSession
-	// freshURLs guarda, por ID, la última URL de descarga renovada en modo web.
+	// freshURLs guarda, por ID, la última URL de descarga pedida (freshURL).
 	freshURLs sync.Map
+	// urlLookupFailed guarda, por ID, cuándo falló la última consulta (no se repite
+	// antes de descargar durante un minuto: se usa la URL conocida).
+	urlLookupFailed sync.Map
 
 	sapiSem        chan struct{}
 	pacingMu       sync.Mutex
@@ -301,28 +295,55 @@ type Client struct {
 
 	waf       wafBreaker // pausa las llamadas a la API de O2 tras un 403 del cortafuegos (waf_breaker.go)
 	wafUpload wafBreaker // pausa las subidas (servidor de subidas) tras un 403 del cortafuegos en ese servidor
+
+	hookMu           sync.Mutex
+	onMediaRefreshed func(MediaRefresh)       // relectura tras subir (upload_oficial.go)
+	settling         map[string]chan struct{} // subidas aún en validación o sin releer (ID → se cierra al terminar)
+
+	validationFirst time.Duration // primera consulta de validación tras subir (WithValidationPolling)
+	validationMax   time.Duration // espera máxima entre consultas de validación
 }
 
 // ErrFileTooLarge se devuelve cuando SAPI rechaza un archivo por superar el tamaño máximo permitido (MED-1020).
 var ErrFileTooLarge = errors.New("SAPI MED-1020: file size exceeds configured max file size limit")
 
+// ErrMediaUnsupported (MED-1050): O2 no admite el archivo con el tipo que indica su
+// extensión (p. ej. un .jpg cuyo contenido no es una imagen). Es definitivo: la app
+// oficial lo deja sin subir y no lo reintenta.
+var ErrMediaUnsupported = errors.New("SAPI MED-1050: the file extension or the format is not supported")
+
 // ErrSessionRefreshTransient indica que la renovación de sesión falló por un
 // problema transitorio (red/5xx), no porque el refresh_token esté revocado.
 var ErrSessionRefreshTransient = errors.New("SAPI session refresh temporarily failed")
 
-func NewClient(cfg config.AccountConfig) (*Client, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, err
-	}
+// Option ajusta un Client al crearlo (NewClient).
+type Option func(*Client)
 
+// WithValidationPolling cambia, para este cliente, cuándo se consulta la validación
+// de un archivo recién subido: la primera consulta a los first y, después, cada vez
+// más espaciadas hasta un máximo de max entre consultas. Por defecto,
+// SAPI_VALIDATION_FIRST_SEC y SAPI_VALIDATION_MAX_SEC (10 s y 1 min, como la app).
+func WithValidationPolling(first, max time.Duration) Option {
+	return func(c *Client) {
+		if first > 0 {
+			c.validationFirst = first
+		}
+		if max > 0 {
+			c.validationMax = max
+		}
+	}
+}
+
+func NewClient(cfg config.AccountConfig, opts ...Option) (*Client, error) {
 	// Transporte HTTP/2 con ClientHello emitido por uTLS, imitando un navegador
 	// convencional para no disparar el AWS CloudFront WAF Bot Control (403).
 	transport := auth.NewFingerprintedTransport()
 	logger.Log("[SAPI] 🔐 Huella TLS (uTLS): %s", auth.FingerprintName())
 
+	// No usamos CookieJar automático en httpClient para evitar que respuestas 401/403
+	// HTML de SAPI inyecten cookies anónimas o duplicadas: las cabeceras Cookie de
+	// sesión (JSESSIONID / validationkey) se gestionan explícitamente desde c.cfg.
 	httpClient := &http.Client{
-		Jar:       jar,
 		Transport: transport,
 		Timeout:   0,
 	}
@@ -352,11 +373,12 @@ func NewClient(cfg config.AccountConfig) (*Client, error) {
 		maxUploadMB:    4096,
 		sapiSem:        make(chan struct{}, maxConcurrent),
 		pacingInterval: pacing,
-		refreshTokenFn: auth.RefreshOAuthToken,
-		sapiLoginFn:    auth.SAPILoginOAuth,
-		persistFn:      config.SaveAccountConfig,
-		loadFn:         config.LoadAccountConfig,
-		sleepFn:        time.Sleep,
+
+		validationFirst: config.ValidationFirstWait(),
+		validationMax:   config.ValidationMaxWait(),
+	}
+	for _, opt := range opts {
+		opt(c)
 	}
 
 	c.syncCookiesLocked()
@@ -422,6 +444,11 @@ func (c *Client) syncCookiesLocked() {
 			Value:  c.cfg.ValidationKey,
 			Path:   "/",
 			Domain: cookieDomain,
+		}, &http.Cookie{
+			Name:   "validationKey",
+			Value:  c.cfg.ValidationKey,
+			Path:   "/",
+			Domain: cookieDomain,
 		})
 	}
 	if c.cfg.JSessionID != "" {
@@ -449,109 +476,7 @@ func (c *Client) SetConfig(cfg config.AccountConfig) {
 	c.uploadURL = auth.GetUploadBaseURL(cfg.Provider)
 	c.rootFolderID = 0
 	c.sessionExpired = false
-	c.refreshTransient = false
-	c.expiryNotified = false
-	c.expiredSince = time.Time{}
 	c.syncCookiesLocked()
-}
-
-// ExpiredSince devuelve desde cuándo la sesión está marcada como expirada
-// (cero si está activa).
-func (c *Client) ExpiredSince() time.Time {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if !c.sessionExpired {
-		return time.Time{}
-	}
-	return c.expiredSince
-}
-
-// persistConfig guarda las credenciales y NO ignora los fallos: con rotación
-// de refresh_token (RFC 6749 §6), perder una escritura significa que tras el
-// siguiente reinicio se presentará un token ya invalidado y la vinculación
-// se perderá.
-func (c *Client) persistConfig(cfg config.AccountConfig) {
-	if c.persistFn == nil {
-		return
-	}
-	err := c.persistFn(cfg)
-	if err == nil {
-		return
-	}
-	logger.Log("[OAuth] ❌ Error guardando credenciales en disco: %v. Reintentando...", err)
-	c.sleep(250 * time.Millisecond)
-	if err2 := c.persistFn(cfg); err2 != nil {
-		logger.Log("[OAuth] ❌ No se pudieron guardar las credenciales rotadas (%v). Si el contenedor se reinicia ahora se perderá la vinculación: revisa permisos y espacio del volumen de tokens.", err2)
-	}
-}
-
-func (c *Client) sleep(d time.Duration) {
-	if c.sleepFn != nil {
-		c.sleepFn(d)
-		return
-	}
-	time.Sleep(d)
-}
-
-// markSessionHealthyLocked limpia el estado de expiración. Debe llamarse con
-// c.mu bloqueado. Devuelve la duración de la caída si había un incidente
-// notificado (para avisar de la recuperación).
-func (c *Client) markSessionHealthyLocked() (recovered bool, downtime time.Duration) {
-	c.sessionExpired = false
-	c.refreshTransient = false
-	if c.expiryNotified {
-		recovered = true
-		if !c.expiredSince.IsZero() {
-			downtime = time.Since(c.expiredSince)
-		}
-	}
-	c.expiryNotified = false
-	c.expiredSince = time.Time{}
-	return recovered, downtime
-}
-
-func (c *Client) fireRecovered(recovered bool, downtime time.Duration) {
-	if !recovered {
-		return
-	}
-	logger.Log("[OAuth] ✅ Sesión recuperada automáticamente tras %v sin necesidad de revincular.", downtime.Round(time.Second))
-	if cb := c.OnSessionRecovered; cb != nil {
-		go cb(downtime)
-	}
-}
-
-func (c *Client) markSessionHealthy() {
-	c.mu.Lock()
-	recovered, downtime := c.markSessionHealthyLocked()
-	c.mu.Unlock()
-	c.fireRecovered(recovered, downtime)
-}
-
-// markSessionExpired marca la sesión como expirada y avisa una sola vez por
-// incidente. La sesión no queda bloqueada para siempre: TryRecoverSession la
-// reintenta en segundo plano.
-func (c *Client) markSessionExpired(reason error) {
-	c.mu.Lock()
-	c.sessionExpired = true
-	c.refreshTransient = false
-	notify := !c.expiryNotified
-	c.expiryNotified = true
-	if c.expiredSince.IsZero() {
-		c.expiredSince = time.Now()
-	}
-	cb := c.OnSessionExpired
-	c.mu.Unlock()
-
-	logger.Log("[!] ⚠️ Sesión marcada como expirada: %v. Se reintentará la recuperación automáticamente en segundo plano; si no se recupera, revincula desde el panel web.", reason)
-	if notify && cb != nil {
-		go cb(reason)
-	}
-}
-
-func (c *Client) setRefreshTransient(v bool) {
-	c.mu.Lock()
-	c.refreshTransient = v
-	c.mu.Unlock()
 }
 
 func (c *Client) IsSessionExpired() bool {
@@ -594,15 +519,46 @@ func (c *Client) appendValidationKey(rawURL string) string {
 	vk := c.cfg.ValidationKey
 	c.mu.RUnlock()
 
-	if vk == "" || strings.Contains(rawURL, "validationkey=") {
+	if vk == "" {
 		return rawURL
 	}
 
-	sep := "?"
-	if strings.Contains(rawURL, "?") {
-		sep = "&"
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
 	}
-	return rawURL + sep + "validationkey=" + url.QueryEscape(vk)
+	// La app oficial pide system/information sin validationkey.
+	if strings.HasSuffix(parsed.Path, "/system/information") && auth.IsDesktopProfile() {
+		return rawURL
+	}
+	// Una URL que ya trae validationkey (p. ej. la URL firmada de descarga de un
+	// archivo) se envía tal cual: cambiar la clave o reordenar la query invalida la
+	// firma y la descarga responde 403.
+	if parsed.Query().Has("validationkey") {
+		return rawURL
+	}
+	if parsed.RawQuery == "" {
+		parsed.RawQuery = "validationkey=" + url.QueryEscape(vk)
+	} else {
+		parsed.RawQuery += "&validationkey=" + url.QueryEscape(vk)
+	}
+	return parsed.String()
+}
+
+// replaceValidationKey pone la validationkey actual en una URL de la API que ya la
+// llevaba (reintento tras renovar la sesión).
+func (c *Client) replaceValidationKey(rawURL string) string {
+	c.mu.RLock()
+	vk := c.cfg.ValidationKey
+	c.mu.RUnlock()
+	parsed, err := url.Parse(rawURL)
+	if vk == "" || err != nil {
+		return rawURL
+	}
+	q := parsed.Query()
+	q.Set("validationkey", vk)
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
 }
 
 func (c *Client) processSAPIResponse(resp *http.Response) bool {
@@ -614,7 +570,11 @@ func (c *Client) processSAPIResponse(resp *http.Response) bool {
 		return false
 	}
 
+	isUploadHost := resp.Request != nil && resp.Request.URL != nil &&
+		strings.HasPrefix(strings.ToLower(resp.Request.URL.Hostname()), "upload.")
+
 	var changed bool
+	var tokensRotated bool
 	c.mu.Lock()
 
 	// 1. Cabecera Authorization devuelta con tokens rotados
@@ -623,14 +583,26 @@ func (c *Client) processSAPIResponse(resp *http.Response) bool {
 			if rotated.AccessToken != "" && rotated.AccessToken != c.cfg.AccessToken {
 				c.cfg.AccessToken = rotated.AccessToken
 				changed = true
+				tokensRotated = true
 			}
 			if rotated.RefreshToken != "" && rotated.RefreshToken != c.cfg.RefreshToken {
 				c.cfg.RefreshToken = rotated.RefreshToken
 				changed = true
+				tokensRotated = true
 			}
 			if rotated.LastRefreshDate > 0 && rotated.LastRefreshDate != c.cfg.LastRefreshDate {
 				c.cfg.LastRefreshDate = rotated.LastRefreshDate
 				changed = true
+			} else if rotated.LastRefreshDate <= 0 && rotated.AccessToken != "" && resp.StatusCode < 400 && auth.IsDesktopProfile() {
+				// Así renueva el cliente oficial de escritorio: cuando
+				// lastrefreshdate + expiresin ya ha pasado, envía la petición igual y
+				// SAPI responde 200 con una cabecera Authorization (en la captura,
+				// con los mismos tokens y sin lastrefreshdate). El cliente guarda lo
+				// recibido y pone lastrefreshdate a la hora de esa respuesta. Nunca
+				// llama a apiseg.telefonica.es para renovar.
+				c.cfg.LastRefreshDate = time.Now().UnixMilli()
+				changed = true
+				tokensRotated = true
 			}
 			if rotated.ExpiresIn != "" && rotated.ExpiresIn != c.cfg.ExpiresIn {
 				c.cfg.ExpiresIn = rotated.ExpiresIn
@@ -639,160 +611,117 @@ func (c *Client) processSAPIResponse(resp *http.Response) bool {
 		}
 	}
 
-	// 2. Cookies de sesión
-	for _, cookie := range resp.Cookies() {
-		if strings.EqualFold(cookie.Name, "validationkey") && cookie.Value != "" && cookie.Value != c.cfg.ValidationKey {
-			c.cfg.ValidationKey = cookie.Value
-			changed = true
-		} else if strings.EqualFold(cookie.Name, "JSESSIONID") && cookie.Value != "" && cookie.Value != c.cfg.JSessionID {
-			c.cfg.JSessionID = cookie.Value
-			changed = true
+	// Si la sesión fue marcada como expirada/revocada y esta respuesta no trae nuevos tokens OAuth,
+	// no capturar cookies ni avanzar LastRefreshDate desde descargas CDN o respuestas cacheadas.
+	if !c.sessionExpired || tokensRotated {
+		// 2. Cookies de sesión (solo en respuestas < 400 para no capturar cookies
+		// anónimas de páginas HTML de error 401/403 como si fueran una sesión autenticada;
+		// además, no sobrescribir una JSESSIONID activa de SAPI desde el host de subidas upload.*)
+		if resp.StatusCode < 400 {
+			for _, cookie := range resp.Cookies() {
+				if strings.EqualFold(cookie.Name, "validationkey") && cookie.Value != "" && cookie.Value != c.cfg.ValidationKey {
+					c.cfg.ValidationKey = cookie.Value
+					changed = true
+				} else if strings.EqualFold(cookie.Name, "JSESSIONID") && cookie.Value != "" && cookie.Value != c.cfg.JSessionID && !(isUploadHost && c.cfg.JSessionID != "") {
+					c.cfg.JSessionID = cookie.Value
+					changed = true
+				}
+			}
+		}
+
+		// 3. Ventana deslizante de LastRefreshDate: SAPI rechaza cabeceras oauth cuando
+		// (now - lastrefreshdate) supera expiresin (3600s). Durante copias largas (>= 1h),
+		// si las peticiones 2xx siguen siendo válidas y han pasado > 25 min, refrescamos el timestamp.
+		// En el perfil "desktop" no se usa: el cliente oficial mantiene la fecha real
+		// y SAPI la renueva con la cabecera Authorization de la respuesta.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && c.cfg.AccessToken != "" && !auth.IsDesktopProfile() {
+			if c.cfg.LastRefreshDate > 1750000000000 && time.Since(time.UnixMilli(c.cfg.LastRefreshDate)) > 25*time.Minute {
+				c.cfg.LastRefreshDate = time.Now().UnixMilli()
+				changed = true
+			}
 		}
 	}
 
 	if changed {
 		c.syncCookiesLocked()
-		c.sessionExpired = false
-	}
-	// Una respuesta 2xx de SAPI demuestra que la sesión funciona, aunque antes
-	// se hubiera dado por expirada (en los logs reales SAPI seguía rotando
-	// credenciales un segundo después de un 401 de apiseg).
-	var recovered bool
-	var downtime time.Duration
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && (c.sessionExpired || c.expiryNotified) {
-		recovered, downtime = c.markSessionHealthyLocked()
+		if tokensRotated {
+			c.sessionExpired = false
+		}
 	}
 	cfgCopy := c.cfg
 	c.mu.Unlock()
 
 	if changed {
-		c.persistConfig(cfgCopy)
+		_ = config.SaveAccountConfig(cfgCopy)
 		logger.Log("[OAuth] ✔ Nuevas credenciales/cookies capturadas y guardadas en disco.")
 	}
-	c.fireRecovered(recovered, downtime)
 	return changed
 }
 
-// applyAuthHeaders sustituye Authorization y Cookie por las credenciales
-// vigentes. Los reintentos deben usarlo: reenviar las cabeceras de la
-// petición original presentaría tokens que SAPI ya ha rotado.
-func applyAuthHeaders(req *http.Request, cfg config.AccountConfig) {
-	req.Header.Del("Authorization")
-	req.Header.Del("Cookie")
-	if cfg.AccessToken != "" {
-		req.Header.Set("Authorization", auth.BuildOAuthHeader(cfg.AccessToken, cfg.RefreshToken, cfg.LastRefreshDate, cfg.ExpiresIn))
+func summarizeHTTPErrorBody(b []byte) string {
+	s := strings.TrimSpace(strings.ToValidUTF8(string(b), "?"))
+	if s == "" {
+		return ""
 	}
-	var parts []string
-	if cfg.JSessionID != "" {
-		parts = append(parts, "JSESSIONID="+cfg.JSessionID)
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "<!doctype html") || strings.Contains(lower, "<html") || strings.HasPrefix(lower, "<!--?xml") {
+		title := ""
+		if start := strings.Index(lower, "<title>"); start != -1 {
+			rest := s[start+len("<title>"):]
+			restLower := lower[start+len("<title>"):]
+			if end := strings.Index(restLower, "</title>"); end != -1 {
+				title = strings.Join(strings.Fields(rest[:end]), " ")
+			}
+		}
+		if title != "" {
+			return fmt.Sprintf("HTML error page (title=%q, %d bytes)", title, len(b))
+		}
+		return fmt.Sprintf("HTML error page (%d bytes)", len(b))
 	}
-	if cfg.ValidationKey != "" {
-		parts = append(parts, "validationkey="+cfg.ValidationKey)
+	collapsed := strings.Join(strings.Fields(s), " ")
+	const maxRunes = 240
+	runes := []rune(collapsed)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
 	}
-	if len(parts) > 0 {
-		req.Header.Set("Cookie", strings.Join(parts, "; "))
-	}
+	return collapsed
 }
 
-// logLoginDiagnostics registra el detalle de una respuesta de /sapi/login/oauth
-// que no ha sido un éxito. El cuerpo ya viene sin tokens (BodyPreview) y sirve
-// para distinguir un dispositivo rechazado, una caída del servicio o un error
-// de formato de las credenciales.
-func logLoginDiagnostics(stage string, res auth.SAPILoginResult) {
-	logger.Log("[OAuth] 🔍 %s: HTTP %d, server=%q, www-authenticate=%q, cookies=%v, tokens_rotados=%t, cuerpo=%q",
-		stage, res.StatusCode, res.Server, res.WWWAuthenticate, res.ResponseCookieNames, res.RefreshedOAuth != nil, res.BodyPreview)
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-// probeSession comprueba con una petición SAPI real (cuota) si las
-// credenciales actuales funcionan. No adquiere el semáforo: se usa desde
-// RefreshSession, que ya se ejecuta dentro de una petición en curso.
-func (c *Client) probeSession() (int, error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		c.mu.RLock()
-		cfg := c.cfg
-		base := c.baseURL
-		c.mu.RUnlock()
-
-		u := c.appendValidationKey(fmt.Sprintf("%s/media?action=get-storage-space&softdeleted=true", base))
-		req, err := http.NewRequest(http.MethodGet, u, nil)
-		if err != nil {
-			return 0, err
-		}
-		req.Header.Set("User-Agent", auth.GetSAPIUserAgent())
-		req.Header.Set("Accept", "*/*")
-		if cfg.DeviceID != "" {
-			req.Header.Set("X-deviceid", cfg.DeviceID)
-		}
-		if cfg.DeviceName != "" {
-			req.Header.Set("X-devicename", cfg.DeviceName)
-		}
-		applyAuthHeaders(req, cfg)
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return 0, err
-		}
-		rotated := c.processSAPIResponse(resp)
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			logger.Log("[OAuth] 🔍 Sonda API (get-storage-space): HTTP %d, server=%q, www-authenticate=%q, tokens_rotados=%t, cuerpo=%q",
-				resp.StatusCode, resp.Header.Get("Server"), resp.Header.Get("WWW-Authenticate"), rotated, auth.SummarizeSAPIBody(body))
-		}
-		if resp.StatusCode == http.StatusUnauthorized && rotated {
-			continue
-		}
-		return resp.StatusCode, nil
-	}
-	return http.StatusUnauthorized, nil
-}
-
-// adoptLoginResult incorpora lo que devuelve /sapi/login/oauth. Los tokens
-// rotados en la cabecera Authorization se guardan SIEMPRE, también en
-// respuestas de error: descartarlos deja al proxy con un refresh_token que el
-// servidor ya ha invalidado.
-func (c *Client) adoptLoginResult(res auth.SAPILoginResult) {
-	c.mu.Lock()
-	changed := false
-	if res.RefreshedOAuth != nil {
-		if v := res.RefreshedOAuth.AccessToken; v != "" && v != c.cfg.AccessToken {
-			c.cfg.AccessToken = v
-			changed = true
-		}
-		if v := res.RefreshedOAuth.RefreshToken; v != "" && v != c.cfg.RefreshToken {
-			c.cfg.RefreshToken = v
-			changed = true
-		}
-		if v := res.RefreshedOAuth.ExpiresIn; v != "" && v != c.cfg.ExpiresIn {
-			c.cfg.ExpiresIn = v
-			changed = true
+func (c *Client) newSAPILoginClient(sapiBase, provider string) (*http.Client, string) {
+	if !isLoopbackURL(sapiBase) {
+		if loginClient, primedJSess, err := auth.NewSAPILoginSession(provider); err == nil && loginClient != nil {
+			return loginClient, primedJSess
 		}
 	}
-	if res.StatusCode == http.StatusOK {
-		if res.ValidationKey != "" && res.ValidationKey != c.cfg.ValidationKey {
-			c.cfg.ValidationKey = res.ValidationKey
-			changed = true
-		}
-		if res.JSessionID != "" && res.JSessionID != c.cfg.JSessionID {
-			c.cfg.JSessionID = res.JSessionID
-			changed = true
-		}
-		if res.LastRefreshDate > 0 && res.LastRefreshDate != c.cfg.LastRefreshDate {
-			c.cfg.LastRefreshDate = res.LastRefreshDate
-			changed = true
-		}
+	jar, _ := cookiejar.New(nil)
+	var transport http.RoundTripper
+	var timeout time.Duration
+	if c.httpClient != nil {
+		transport = c.httpClient.Transport
+		timeout = c.httpClient.Timeout
 	}
-	if changed {
-		c.syncCookiesLocked()
-	}
-	cfgCopy := c.cfg
-	c.mu.Unlock()
-	if changed {
-		c.persistConfig(cfgCopy)
-	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		Jar:       jar,
+	}, ""
 }
 
 func (c *Client) RefreshSession() bool {
+	ok, _ := c.refreshSessionInternal(false)
+	return ok
+}
+
+func (c *Client) refreshSessionInternal(forceOAuth bool) (bool, bool) {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
@@ -804,267 +733,272 @@ func (c *Client) RefreshSession() bool {
 		// Si caducó, hay que volver a iniciarla desde el panel.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		return ws.CheckLogin(ctx)
+		return ws.CheckLogin(ctx), false
 	}
 
 	c.mu.RLock()
 	cfg := c.cfg
 	alreadyExpired := c.sessionExpired
-	sapiBase := c.baseURL
+	lastRefresh := c.cfg.LastRefreshDate
 	c.mu.RUnlock()
 
 	if alreadyExpired {
-		return false
+		return false, false
 	}
 
 	if cfg.AccessToken == "" && cfg.RefreshToken == "" {
-		return false
+		return false, false
+	}
+
+	// Tras un login fallido no se vuelve a intentar hasta que pasa la espera: cada
+	// 401 de las peticiones en curso pediría otro login y O2 (CloudFront/WAF)
+	// bloquea las ráfagas de logins.
+	if !forceOAuth && auth.IsDesktopProfile() {
+		c.mu.RLock()
+		retryAt := c.loginRetryAt
+		c.mu.RUnlock()
+		if time.Now().Before(retryAt) {
+			c.mu.Lock()
+			c.refreshTransient = true
+			c.mu.Unlock()
+			return false, true
+		}
 	}
 
 	logger.Log("[OAuth] 🔄 Renovando sesión SAPI...")
-	c.setRefreshTransient(false)
+	c.mu.Lock()
+	c.refreshTransient = false
+	c.mu.Unlock()
 
 	// 1. Intento primario: SAPILoginOAuth con access_token actual
-	if cfg.AccessToken != "" {
-		res := c.sapiLoginFn(c.httpClient, sapiBase, cfg.AccessToken, cfg.RefreshToken, cfg.DeviceID, cfg.DeviceName, cfg.LastRefreshDate, cfg.ExpiresIn)
-		// Guardar tokens rotados aunque la respuesta no sea un éxito.
-		c.adoptLoginResult(res)
-		// Un 200 con cookies NO garantiza que el access_token siga siendo válido:
-		// SAPI puede devolver cookies de sesión y un cuerpo de error. Exigimos además
-		// evidencia de una sesión OAuth real (credenciales rotadas o responsetime) para
-		// no dar por buena una renovación falsa y quedarnos en bucle de 401.
-		if res.StatusCode == http.StatusOK && (res.ValidationKey != "" || res.JSessionID != "") &&
-			(res.RefreshedOAuth != nil || res.LastRefreshDate > 0) {
-			c.markSessionHealthy()
-			logger.Log("[OAuth] ✔ Sesión SAPI refrescada con éxito.")
-			return true
-		}
-		if res.Error != nil && res.StatusCode == 0 {
-			logger.Log("[OAuth] ℹ️ /sapi/login/oauth no respondió (%v); se intentará el canje de refresh_token.", res.Error)
-		} else {
-			logger.Log("[OAuth] ℹ️ /sapi/login/oauth con el access_token actual devolvió HTTP %d; se intentará el canje de refresh_token.", res.StatusCode)
-			logLoginDiagnostics("Login con access_token actual", res)
-		}
+	c.mu.RLock()
+	sapiBase := c.baseURL
+	c.mu.RUnlock()
+	if sapiBase == "" {
+		sapiBase = auth.GetSAPIBaseURL(cfg.Provider)
 	}
 
-	// 2. Canjear refresh_token en apiseg.telefonica.es. Se relee la
-	// configuración en cada intento por si SAPI ha rotado el token entretanto
-	// (RFC 6749 §6: el cliente debe usar siempre el refresh_token más reciente).
+	var step1 *auth.SAPILoginResult
+	if !forceOAuth && cfg.AccessToken != "" {
+		wasStaleLRD := cfg.LastRefreshDate > 1750000000000 && time.Since(time.UnixMilli(cfg.LastRefreshDate)) > 45*time.Minute
+		loginLRD := cfg.LastRefreshDate
+		if loginLRD <= 0 || wasStaleLRD {
+			loginLRD = time.Now().UnixMilli()
+		}
+		loginClient, primedJSess := c.newSAPILoginClient(sapiBase, cfg.Provider)
+		res := auth.SAPILoginOAuth(loginClient, sapiBase, cfg.AccessToken, cfg.RefreshToken, cfg.DeviceID, cfg.DeviceName, loginLRD, cfg.ExpiresIn)
+		step1 = &res
+		// Un 200 con cookies NO garantiza que el access_token siga siendo válido:
+		// SAPI puede devolver cookies de sesión y un cuerpo de error. Exigimos además
+		// evidencia de una sesión OAuth real (credenciales rotadas o validationkey sin error),
+		// haber obtenido por primera vez la JSESSIONID en arranque en frío, o estar renovando
+		// una sesión cuya marca LastRefreshDate superó los 45 minutos.
+		hasSession := res.ValidationKey != "" || res.RefreshedOAuth != nil || (cfg.JSessionID == "" && primedJSess != "") || (wasStaleLRD && (res.JSessionID != "" || primedJSess != ""))
+		if res.StatusCode == http.StatusOK && res.Error == nil && hasSession {
+			c.mu.Lock()
+			c.sessionExpired = false
+			c.loginFailures, c.loginFailingSince, c.loginRetryAt = 0, time.Time{}, time.Time{}
+			if res.ValidationKey != "" {
+				c.cfg.ValidationKey = res.ValidationKey
+			}
+			if res.JSessionID != "" {
+				c.cfg.JSessionID = res.JSessionID
+			} else if primedJSess != "" && (c.cfg.JSessionID == "" || wasStaleLRD) {
+				c.cfg.JSessionID = primedJSess
+			}
+			if res.LastRefreshDate > 0 {
+				c.cfg.LastRefreshDate = res.LastRefreshDate
+			} else if res.ResponseTime > 0 {
+				c.cfg.LastRefreshDate = res.ResponseTime
+			} else if wasStaleLRD || c.cfg.LastRefreshDate <= 0 {
+				c.cfg.LastRefreshDate = loginLRD
+			}
+			if res.RefreshedOAuth != nil {
+				if res.RefreshedOAuth.AccessToken != "" {
+					c.cfg.AccessToken = res.RefreshedOAuth.AccessToken
+				}
+				if res.RefreshedOAuth.RefreshToken != "" {
+					c.cfg.RefreshToken = res.RefreshedOAuth.RefreshToken
+				}
+			}
+			c.syncCookiesLocked()
+			cfgCopy := c.cfg
+			c.mu.Unlock()
+
+			_ = config.SaveAccountConfig(cfgCopy)
+			logger.Log("[OAuth] ✔ Sesión SAPI refrescada con éxito (%s).", cfgCopy.Provider)
+			return true, false
+		}
+		logger.Log("[OAuth] ℹ️ Paso 1 (SAPILoginOAuth) no renovó sesión para %s (HTTP %d, vk=%v, js=%v, err=%v); escalando a Paso 2...", cfg.Provider, res.StatusCode, res.ValidationKey != "", res.JSessionID != "" || primedJSess != "", res.Error)
+	}
+
+	// Evitar rotar el refresh_token repetidamente si ya se renovó recientemente (<30s)
+	// y ya existe una sesión (JSESSIONID/validationkey) activa. Devolvemos usedStep2=true
+	// para impedir que doRequestLocked escale a forceOAuth=true saltándose el cooldown.
+	if !forceOAuth && lastRefresh > 0 && time.Since(time.UnixMilli(lastRefresh)) < 30*time.Second && (cfg.ValidationKey != "" || cfg.JSessionID != "") {
+		logger.Log("[OAuth] ℹ️ Tokens renovados recientemente (<30s). Omitiendo rotación redundante de refresh_token.")
+		return true, true
+	}
+
+	// El cliente oficial de escritorio nunca renueva en apiseg.telefonica.es: quien
+	// rota los tokens es SAPI (cabecera Authorization de sus respuestas). Canjear el
+	// refresh_token por nuestra cuenta compite con esa rotación y acaba en
+	// "invalid_request / Invalid Token". En el perfil "desktop" solo se hace si se
+	// pide expresamente con OAUTH_REFRESH_FALLBACK=true.
+	if !apisegRefreshAllowed() {
+		if c.desktopLoginFailed(step1) {
+			return false, true
+		}
+		c.mu.Lock()
+		wasExpired := c.sessionExpired
+		c.sessionExpired = true
+		c.refreshTransient = false
+		c.mu.Unlock()
+		logger.Log("[!] ⚠️ SAPI rechaza la sesión y el perfil de escritorio no renueva en apiseg (OAUTH_REFRESH_FALLBACK desactivado). Revincula la cuenta desde el panel web.")
+		if !wasExpired && c.OnSessionExpired != nil {
+			go c.OnSessionExpired(errors.New("sesión expirada (HTTP 401)"))
+		}
+		return false, true
+	}
+
+	// 2. Si falla o expiró, canjear refresh_token en apiseg.telefonica.es.
+	// Reintentamos errores transitorios: un fallo puntual no debe convertir un
+	// DELETE de HyperBackup en un 405 y dejar el repositorio en state=broken.
 	var refreshErr error
 	var tokens *auth.OAuthTokens
-	if c.GetConfig().RefreshToken != "" {
+	if cfg.RefreshToken != "" {
 		const refreshAttempts = 3
 		for attempt := 0; attempt < refreshAttempts; attempt++ {
-			current := c.GetConfig()
-			logger.Log("[OAuth] 🔄 Canjeando refresh_token en apiseg.telefonica.es (%s) (%d/%d)...", current.Provider, attempt+1, refreshAttempts)
+			logger.Log("[OAuth] 🔄 Canjeando refresh_token en apiseg.telefonica.es (%s) (%d/%d)...", cfg.Provider, attempt+1, refreshAttempts)
 			c.httpClient.CloseIdleConnections()
-			tokens, refreshErr = c.refreshTokenFn(current.RefreshToken, current.Provider)
+			tokens, refreshErr = auth.RefreshOAuthToken(cfg.RefreshToken, cfg.Provider)
 			if refreshErr == nil {
 				break
 			}
-			if classifyRefreshError(refreshErr) != refreshErrTransient {
+			if isTerminalRefreshError(refreshErr) {
 				break
 			}
 			if attempt < refreshAttempts-1 {
 				backoff := time.Duration(1<<attempt) * time.Second
 				logger.Log("[OAuth] ⏳ Error transitorio al renovar sesión: %v. Reintentando en %v...", refreshErr, backoff)
-				c.sleep(backoff)
+				time.Sleep(backoff)
 			}
 		}
-
 		if refreshErr == nil && tokens != nil && tokens.AccessToken != "" {
 			c.mu.Lock()
+			c.sessionExpired = false
 			c.cfg.AccessToken = tokens.AccessToken
 			if tokens.RefreshToken != "" {
 				c.cfg.RefreshToken = tokens.RefreshToken
-			}
-			if tokens.ExpiresIn > 0 {
-				c.cfg.ExpiresIn = strconv.Itoa(tokens.ExpiresIn)
 			}
 			c.cfg.LastRefreshDate = time.Now().UnixMilli()
 			cfgCopy := c.cfg
 			c.mu.Unlock()
 
 			// Persistir inmediatamente los nuevos tokens para proteger contra RTR (Refresh Token Rotation)
-			c.persistConfig(cfgCopy)
+			_ = config.SaveAccountConfig(cfgCopy)
 
-			// Con nuevo access_token, inicializar SAPI. Reintentamos el login
-			// (sin volver a rotar el refresh_token) por si el 401 es puntual.
+			// Con nuevo access_token, inicializar SAPI tanto para Movistar como para O2
+			// para autenticar la cookie JSESSIONID antes de las llamadas SAPI.
+			loginClient, primedJSess := c.newSAPILoginClient(sapiBase, cfgCopy.Provider)
+
 			var res auth.SAPILoginResult
 			for attempt := 0; attempt < 3; attempt++ {
-				cur := c.GetConfig()
-				res = c.sapiLoginFn(c.httpClient, sapiBase, cur.AccessToken, cur.RefreshToken, cur.DeviceID, cur.DeviceName, cur.LastRefreshDate, cur.ExpiresIn)
-				c.adoptLoginResult(res)
-				if res.StatusCode != http.StatusUnauthorized {
+				res = auth.SAPILoginOAuth(loginClient, sapiBase, tokens.AccessToken, cfgCopy.RefreshToken, cfgCopy.DeviceID, cfgCopy.DeviceName, cfgCopy.LastRefreshDate, cfgCopy.ExpiresIn)
+				if res.StatusCode == http.StatusOK && res.Error == nil {
 					break
 				}
 				if attempt < 2 {
-					logger.Log("[OAuth] ⏳ SAPI devolvió 401 tras refresco; reintentando login en %v...", time.Duration(attempt+1)*time.Second)
-					c.sleep(time.Duration(attempt+1) * time.Second)
+					logger.Log("[OAuth] ⏳ SAPI devolvió %d tras refresco; reintentando login en %v...", res.StatusCode, time.Duration(attempt+1)*time.Second)
+					time.Sleep(time.Duration(attempt+1) * time.Second)
 				}
 			}
-			if res.StatusCode == http.StatusOK {
-				c.markSessionHealthy()
-				logger.Log("[OAuth] ✔ Tokens renovados y sesión SAPI inicializada con éxito.")
-				return true
-			}
-			logLoginDiagnostics("Login tras refresco", res)
+			if res.StatusCode == http.StatusOK && res.Error == nil {
+				c.mu.Lock()
+				c.sessionExpired = false
+				if res.ValidationKey != "" {
+					c.cfg.ValidationKey = res.ValidationKey
+				}
+				if res.JSessionID != "" {
+					c.cfg.JSessionID = res.JSessionID
+				} else if primedJSess != "" {
+					c.cfg.JSessionID = primedJSess
+				}
+				if res.LastRefreshDate > 0 {
+					c.cfg.LastRefreshDate = res.LastRefreshDate
+				}
+				if res.RefreshedOAuth != nil {
+					if res.RefreshedOAuth.AccessToken != "" {
+						c.cfg.AccessToken = res.RefreshedOAuth.AccessToken
+					}
+					if res.RefreshedOAuth.RefreshToken != "" {
+						c.cfg.RefreshToken = res.RefreshedOAuth.RefreshToken
+					}
+				}
+				c.syncCookiesLocked()
+				cfgCopy2 := c.cfg
+				c.mu.Unlock()
 
-			// La vinculación inicial ya no usa /sapi/login/oauth (el cliente de
-			// escritorio actual no lo referencia): antes de tirar unos tokens
-			// recién emitidos, comprobar si la API funciona directamente con ellos.
-			status, probeErr := c.probeSession()
-			if probeErr == nil && status == http.StatusOK {
-				c.markSessionHealthy()
-				logger.Log("[OAuth] ✔ Tokens renovados. /sapi/login/oauth devolvió HTTP %d, pero la API acepta los tokens nuevos: sesión activa.", res.StatusCode)
-				return true
+				_ = config.SaveAccountConfig(cfgCopy2)
+				logger.Log("[OAuth] ✔ Tokens renovados y sesión SAPI inicializada con éxito (%s).", cfgCopy.Provider)
+				return true, true
 			}
-			if probeErr == nil && status == http.StatusUnauthorized {
-				c.markSessionExpired(fmt.Errorf("SAPI rechaza la sesión tras renovar los tokens (login HTTP %d, API HTTP 401)", res.StatusCode))
-				return false
+			// Si SAPI devolvió error tras renovar tokens en apiseg, no marcamos la sesión
+			// como expirada permanentemente: el access_token recién emitido es válido y se
+			// permite que las peticiones continúen con él (conservando la JSESSIONID preparada).
+			logger.Log("[OAuth] ⚠️ Inicialización SAPI devolvió HTTP %d tras refresco OAuth (%v) para %s. Continuando con nuevo access_token...", res.StatusCode, res.Error, cfgCopy.Provider)
+			c.mu.Lock()
+			c.sessionExpired = false
+			if primedJSess != "" && c.cfg.JSessionID == "" {
+				c.cfg.JSessionID = primedJSess
 			}
-			logger.Log("[OAuth] ⚠️ Inicialización SAPI devolvió HTTP %d tras refresco y la comprobación de la API no fue concluyente (HTTP %d, %v). Se conservan los tokens nuevos.", res.StatusCode, status, probeErr)
-			c.setRefreshTransient(true)
-			return false
-		}
-		if refreshErr != nil {
+			c.syncCookiesLocked()
+			cfgCopy2 := c.cfg
+			c.mu.Unlock()
+			_ = config.SaveAccountConfig(cfgCopy2)
+			return true, true
+		} else if refreshErr != nil {
 			logger.Log("[OAuth] ❌ Error canjeando refresh_token: %v", refreshErr)
 		}
 	}
 
-	if refreshErr == nil {
-		logger.Log("[!] ⚠️ No se pudo renovar la sesión (sin refresh_token utilizable). Conservando credenciales para futuros reintentos.")
-		return false
-	}
+	if refreshErr != nil && isTerminalRefreshError(refreshErr) {
+		c.mu.Lock()
+		wasExpired := c.sessionExpired
+		c.sessionExpired = true
+		c.refreshTransient = false
+		c.mu.Unlock()
 
-	switch classifyRefreshError(refreshErr) {
-	case refreshErrTransient:
-		c.setRefreshTransient(true)
+		logger.Log("[!] ⚠️ ERROR 401: El refresh_token ha expirado o ha sido revocado. Pausando reintentos automáticos hasta revinculación en el panel web.")
+		if !wasExpired && c.OnSessionExpired != nil {
+			go c.OnSessionExpired(errors.New("sesión expirada (HTTP 401)"))
+		}
+	} else {
+		if refreshErr != nil {
+			c.mu.Lock()
+			c.refreshTransient = true
+			c.mu.Unlock()
+		}
 		logger.Log("[!] ⚠️ Error transitorio durante renovación de sesión. Conservando credenciales para futuros reintentos.")
-		return false
-	default:
-		// apiseg ha rechazado el refresh_token. Antes de rendirse, comprobar si
-		// la sesión SAPI sigue viva: puede seguir funcionando con las
-		// credenciales que rota en cada respuesta.
-		status, probeErr := c.probeSession()
-		if probeErr == nil && status == http.StatusOK {
-			c.markSessionHealthy()
-			logger.Log("[OAuth] ✔ apiseg rechazó el refresh_token (%v), pero la sesión SAPI sigue activa. Se conserva la vinculación.", refreshErr)
-			return true
-		}
-		if probeErr != nil || status != http.StatusUnauthorized {
-			c.setRefreshTransient(true)
-			logger.Log("[!] ⚠️ apiseg rechazó el refresh_token (%v) y la comprobación de la API no fue concluyente (HTTP %d, %v). Se reintentará más tarde.", refreshErr, status, probeErr)
-			return false
-		}
-		c.markSessionExpired(refreshErr)
-		return false
 	}
+	return false, true
 }
 
-type refreshErrClass int
-
-const (
-	// Error de red, 5xx, 429...: reintentar con el mismo refresh_token.
-	refreshErrTransient refreshErrClass = iota
-	// apiseg rechazó la petición sin decir que el grant sea inválido (p. ej.
-	// 401 invalid_client): no reintentar en bucle, pero verificar la sesión.
-	refreshErrRejected
-	// invalid_grant: refresh_token caducado o revocado (RFC 6749 §5.2).
-	refreshErrRevoked
-)
-
-func classifyRefreshError(err error) refreshErrClass {
-	if err == nil {
-		return refreshErrTransient
+// apisegRefreshAllowed indica si se puede canjear el refresh_token en apiseg:
+// siempre en el perfil "browser"; en "desktop", solo con OAUTH_REFRESH_FALLBACK=true.
+func apisegRefreshAllowed() bool {
+	if !auth.IsDesktopProfile() {
+		return true
 	}
-	if auth.IsInvalidGrant(err) {
-		return refreshErrRevoked
-	}
-	var oe *auth.OAuthError
-	if errors.As(err, &oe) {
-		switch {
-		case oe.StatusCode >= 500, oe.StatusCode == http.StatusTooManyRequests, oe.StatusCode == http.StatusRequestTimeout:
-			return refreshErrTransient
-		case oe.StatusCode >= 400:
-			return refreshErrRejected
-		}
-		return refreshErrTransient
-	}
-	if strings.Contains(err.Error(), "invalid_grant") {
-		return refreshErrRevoked
-	}
-	return refreshErrTransient
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("OAUTH_REFRESH_FALLBACK")), "true")
 }
 
-// isTerminalRefreshError indica si el refresh_token está definitivamente
-// invalidado. Un 401 genérico ya NO se considera terminal: según RFC 6749
-// §5.2 un grant revocado se señala con invalid_grant.
 func isTerminalRefreshError(err error) bool {
-	return err != nil && classifyRefreshError(err) == refreshErrRevoked
-}
-
-// TryRecoverSession intenta salir del estado "expirada" sin intervención del
-// usuario: recarga los tokens de disco, comprueba la API y, si hace falta,
-// vuelve a renovar. Devuelve true si la sesión queda operativa.
-func (c *Client) TryRecoverSession() bool {
-	c.acquireSlot()
-	defer c.releaseSlot()
-
-	c.mu.RLock()
-	expired := c.sessionExpired
-	phone := c.cfg.Phone
-	c.mu.RUnlock()
-	if !expired {
-		return true
+	if err == nil {
+		return false
 	}
-
-	var disk config.AccountConfig
-	if c.loadFn != nil {
-		disk = c.loadFn(phone)
-	}
-
-	c.mu.Lock()
-	if disk.RefreshToken != "" && disk.RefreshToken != c.cfg.RefreshToken {
-		c.cfg.AccessToken = disk.AccessToken
-		c.cfg.RefreshToken = disk.RefreshToken
-		c.cfg.LastRefreshDate = disk.LastRefreshDate
-		if disk.ExpiresIn != "" {
-			c.cfg.ExpiresIn = disk.ExpiresIn
-		}
-		if disk.ValidationKey != "" {
-			c.cfg.ValidationKey = disk.ValidationKey
-		}
-		if disk.JSessionID != "" {
-			c.cfg.JSessionID = disk.JSessionID
-		}
-		c.syncCookiesLocked()
-		logger.Log("[OAuth] 📂 Se han encontrado credenciales más recientes en disco; se usarán para la recuperación.")
-	}
-	// Permitir que RefreshSession vuelva a intentarlo; expiryNotified se
-	// mantiene para no repetir la alerta y avisar si se recupera.
-	c.sessionExpired = false
-	c.mu.Unlock()
-
-	logger.Log("[OAuth] 🩺 Intentando recuperar la sesión expirada automáticamente...")
-	status, err := c.probeSession()
-	if err == nil && status == http.StatusOK {
-		c.markSessionHealthy()
-		return true
-	}
-	if c.RefreshSession() {
-		return true
-	}
-
-	c.mu.Lock()
-	c.sessionExpired = true
-	if c.expiredSince.IsZero() {
-		c.expiredSince = time.Now()
-	}
-	c.expiryNotified = true
-	c.mu.Unlock()
-	logger.Log("[OAuth] ⏸️ La recuperación automática no ha tenido éxito; se volverá a intentar más tarde.")
-	return false
+	msg := err.Error()
+	return strings.Contains(msg, "401") || strings.Contains(msg, "invalid_grant")
 }
 
 func (c *Client) SetPacingInterval(d time.Duration) {
@@ -1105,10 +1039,15 @@ func (c *Client) releaseSlot() {
 }
 
 func (c *Client) refreshSession() bool {
+	ok, _ := c.refreshSessionWithMode(false)
+	return ok
+}
+
+func (c *Client) refreshSessionWithMode(forceOAuth bool) (bool, bool) {
 	if c.refreshFn != nil {
-		return c.refreshFn()
+		return c.refreshFn(), true
 	}
-	return c.RefreshSession()
+	return c.refreshSessionInternal(forceOAuth)
 }
 
 func (c *Client) DoRequest(req *http.Request) (*http.Response, error) {
@@ -1116,8 +1055,19 @@ func (c *Client) DoRequest(req *http.Request) (*http.Response, error) {
 	if until := freno.blockedUntil(); !until.IsZero() {
 		return nil, wafBlockedError(until, req.Method, req.URL.Path)
 	}
-	c.acquireSlot()
-	defer c.releaseSlot()
+	// El envío de contenido al servidor de subidas no ocupa el hueco de la API: dura
+	// todo lo que tarde en llegar el archivo (en flujo, lo que tarde el cliente en
+	// mandarlo), y retenerlo bloqueaba cualquier otra llamada a la API mientras
+	// tanto: el interbloqueo con restic -> rclone, que necesita respuesta a otras
+	// peticiones para seguir enviando. Las subidas tienen su propio límite (uploadSem)
+	// y su propio freno del cortafuegos; la app oficial también sigue con su latido y
+	// sus consultas a la API mientras sube.
+	if freno == &c.wafUpload {
+		c.paceRequest()
+	} else {
+		c.acquireSlot()
+		defer c.releaseSlot()
+	}
 	// Las peticiones que esperaban turno cuando saltó el bloqueo tampoco se envían.
 	if until := freno.blockedUntil(); !until.IsZero() {
 		return nil, wafBlockedError(until, req.Method, req.URL.Path)
@@ -1139,29 +1089,47 @@ func (c *Client) doRequestLocked(req *http.Request) (*http.Response, error) {
 	c.mu.RUnlock()
 
 	// Inyectar cabeceras comunes
+	desktop := auth.IsDesktopProfile()
 	userAgent := auth.GetSAPIUserAgent()
 	req.Header.Set("User-Agent", userAgent)
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "*/*")
 	}
-	if cfg.DeviceID != "" {
-		req.Header.Set("X-deviceid", cfg.DeviceID)
+	if desktop {
+		// Mismas cabeceras que el cliente oficial de escritorio (sin Referer,
+		// X-Requested-With ni X-devicename; x-request-id por petición).
+		if req.Header.Get("Accept-Language") == "" {
+			req.Header.Set("Accept-Language", auth.DesktopAcceptLanguage)
+		}
+		if req.Header.Get("x-request-id") == "" {
+			req.Header.Set("x-request-id", auth.NewRequestID())
+		}
+		// La app envía «Connection: Keep-Alive» aunque abra una conexión por petición.
+		if req.Header.Get("Connection") == "" {
+			req.Header.Set("Connection", "Keep-Alive")
+		}
+	} else {
+		if req.Header.Get("Referer") == "" && req.URL != nil && req.URL.Host != "" {
+			req.Header.Set("Referer", req.URL.Scheme+"://"+req.URL.Host+"/")
+		}
+		if req.Header.Get("X-Requested-With") == "" {
+			req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		}
+		if req.Header.Get("Accept-Language") == "" {
+			req.Header.Set("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
+		}
 	}
-	if cfg.DeviceName != "" {
+	if cfg.DeviceID != "" {
+		req.Header.Set("X-deviceid", auth.SanitizeDeviceID(cfg.DeviceID))
+	}
+	if cfg.DeviceName != "" && !desktop {
 		req.Header.Set("X-devicename", cfg.DeviceName)
 	}
 	if cfg.AccessToken != "" {
 		req.Header.Set("Authorization", auth.BuildOAuthHeader(cfg.AccessToken, cfg.RefreshToken, cfg.LastRefreshDate, cfg.ExpiresIn))
 	}
 	if req.Header.Get("Cookie") == "" && (cfg.ValidationKey != "" || cfg.JSessionID != "") {
-		var parts []string
-		if cfg.JSessionID != "" {
-			parts = append(parts, "JSESSIONID="+cfg.JSessionID)
-		}
-		if cfg.ValidationKey != "" {
-			parts = append(parts, "validationkey="+cfg.ValidationKey)
-		}
-		req.Header.Set("Cookie", strings.Join(parts, "; "))
+		req.Header.Set("Cookie", sessionCookieHeader(cfg.JSessionID, cfg.ValidationKey))
 	}
 
 	// Asegurar validationkey en la URL si no está presente
@@ -1197,7 +1165,7 @@ func (c *Client) doRequestLocked(req *http.Request) (*http.Response, error) {
 			// para que el reintento del llamante (la subida desde disco) ya vaya con credenciales
 			// válidas. Antes solo la renovaban las llamadas a la API; con la API en pausa por el
 			// WAF nadie la renovaba y cada subida daba 401 (12/11/2026).
-			if c.HasCredentials() && !c.IsSessionExpired() {
+			if !credentialsRotated && c.HasCredentials() && !c.IsSessionExpired() {
 				c.refreshSession()
 			}
 			return resp, nil
@@ -1205,41 +1173,28 @@ func (c *Client) doRequestLocked(req *http.Request) (*http.Response, error) {
 		if c.HasCredentials() && !c.IsSessionExpired() {
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			if c.RefreshSession() {
-				// Reintentar petición con nuevas credenciales
-				c.mu.RLock()
-				newCfg := c.cfg
-				c.mu.RUnlock()
-
-				var retryBody io.Reader
-				if req.GetBody != nil {
-					rb, err := req.GetBody()
-					if err != nil {
-						resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-						return resp, err
+			if ok, usedStep2 := c.refreshSessionWithMode(false); ok {
+				resp2, err2 := c.retryRequestWithCurrentConfig(req)
+				if err2 == nil && resp2.StatusCode == http.StatusUnauthorized && !usedStep2 {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 4096))
+					_ = resp2.Body.Close()
+					if ok2, _ := c.refreshSessionWithMode(true); ok2 {
+						resp2, err2 = c.retryRequestWithCurrentConfig(req)
+					} else {
+						resp2 = nil
+						err2 = nil
 					}
-					retryBody = rb
 				}
-
-				newReq, err := http.NewRequest(req.Method, req.URL.String(), retryBody)
-				if err != nil {
-					resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-					return resp, err
-				}
-				newReq.Header = req.Header.Clone()
-				applyAuthHeaders(newReq, newCfg)
-				newReq.URL, _ = url.Parse(c.appendValidationKey(newReq.URL.String()))
-
-				resp2, err2 := c.httpClient.Do(newReq)
-				if err2 == nil {
-					c.processSAPIResponse(resp2)
+				if err2 == nil && resp2 != nil {
 					return resp2, nil
 				}
-				var urlErr *url.Error
-				if errors.As(err2, &urlErr) && urlErr.Err != nil {
-					return resp2, fmt.Errorf("SAPI retry failed (%s %s): %w", newReq.Method, newReq.URL.Path, urlErr.Err)
+				if err2 != nil {
+					var urlErr *url.Error
+					if errors.As(err2, &urlErr) && urlErr.Err != nil {
+						return resp2, fmt.Errorf("SAPI retry failed (%s %s): %w", req.Method, req.URL.Path, urlErr.Err)
+					}
+					return resp2, err2
 				}
-				return resp2, err2
 			}
 			if c.RefreshTransient() {
 				return nil, fmt.Errorf("%w (%s %s)", ErrSessionRefreshTransient, req.Method, req.URL.Path)
@@ -1265,7 +1220,7 @@ func (c *Client) doRequestLocked(req *http.Request) (*http.Response, error) {
 			}
 			logger.Log("[SAPI] ⏳ Rate limit, timeout o servicio ocupado (%s %s HTTP %d). Reintentando en %v (%d/%d)...", req.Method, req.URL.Path, resp.StatusCode, sleepDur, retry, maxBackoffRetries)
 			resp.Body.Close()
-			c.sleep(sleepDur)
+			time.Sleep(sleepDur)
 
 			var retryBody io.Reader
 			if req.GetBody != nil {
@@ -1280,8 +1235,6 @@ func (c *Client) doRequestLocked(req *http.Request) (*http.Response, error) {
 				return nil, err
 			}
 			newReq.Header = req.Header.Clone()
-			// Las respuestas 429/503 también pueden rotar tokens: usar los vigentes.
-			applyAuthHeaders(newReq, c.GetConfig())
 			respRetry, errRetry := c.httpClient.Do(newReq)
 			if errRetry != nil {
 				return nil, errRetry
@@ -1295,6 +1248,21 @@ func (c *Client) doRequestLocked(req *http.Request) (*http.Response, error) {
 	}
 
 	return resp, nil
+}
+
+// sessionCookieHeader construye la cabecera Cookie de sesión. El cliente oficial de
+// escritorio envía solo JSESSIONID (la validationkey va en la URL); el perfil
+// "browser" añade además validationKey/validationkey como la web.
+func sessionCookieHeader(jsessionID, validationKey string) string {
+	var parts []string
+	if jsessionID != "" {
+		parts = append(parts, "JSESSIONID="+jsessionID)
+	}
+	if validationKey != "" && (!auth.IsDesktopProfile() || jsessionID == "") {
+		parts = append(parts, "validationKey="+validationKey)
+		parts = append(parts, "validationkey="+validationKey)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (c *Client) retryRequestWithCurrentConfig(req *http.Request) (*http.Response, error) {
@@ -1312,8 +1280,15 @@ func (c *Client) retryRequestWithCurrentConfig(req *http.Request) (*http.Respons
 		return nil, err
 	}
 	newReq.Header = req.Header.Clone()
-	applyAuthHeaders(newReq, cfg)
-	newReq.URL, _ = url.Parse(c.appendValidationKey(newReq.URL.String()))
+	newReq.Header.Del("Authorization")
+	newReq.Header.Del("Cookie")
+	if cfg.AccessToken != "" {
+		newReq.Header.Set("Authorization", auth.BuildOAuthHeader(cfg.AccessToken, cfg.RefreshToken, cfg.LastRefreshDate, cfg.ExpiresIn))
+	}
+	if cfg.JSessionID != "" || cfg.ValidationKey != "" {
+		newReq.Header.Set("Cookie", sessionCookieHeader(cfg.JSessionID, cfg.ValidationKey))
+	}
+	newReq.URL, _ = url.Parse(c.replaceValidationKey(newReq.URL.String()))
 	resp, err := c.httpClient.Do(newReq)
 	if err != nil {
 		return nil, err
@@ -1645,6 +1620,10 @@ func (c *Client) ListAllMediaInFolder(folderID int64) ([]MediaItem, error) {
 		}
 		for i := range res.Data.Media {
 			res.Data.Media[i].FolderID = folderID
+			// La URL del listado está recién firmada: sirve para descargar sin pedirla otra vez.
+			if res.Data.Media[i].ID != "" && res.Data.Media[i].URL != "" {
+				c.storeFreshURL(res.Data.Media[i].ID, res.Data.Media[i].URL)
+			}
 		}
 		allFiles = append(allFiles, res.Data.Media...)
 		if len(res.Data.Media) < limit {
@@ -1660,10 +1639,53 @@ func (c *Client) ListAllMediaInFolder(folderID int64) ([]MediaItem, error) {
 // descarga. Devuelve (nil, nil) si SAPI responde correctamente pero todavía no lo
 // conoce (p. ej. justo después de subirlo, mientras se indexa).
 func (c *Client) GetMediaByID(mediaID string) (*MediaItem, error) {
+	items, err := c.getMediaByIDs([]string{mediaID})
+	if err != nil {
+		c.urlLookupFailed.Store(mediaID, time.Now())
+		return nil, err
+	}
+	c.urlLookupFailed.Delete(mediaID)
+	for i := range items {
+		if items[i].ID == mediaID {
+			// Toda consulta por ID trae una URL de descarga recién firmada.
+			if items[i].URL != "" {
+				c.storeFreshURL(mediaID, items[i].URL)
+			}
+			return &items[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// RenewDownloadURLs pide las URL de descarga de varios archivos de una vez (de 50
+// en 50, como la web) y las recuerda como recién pedidas.
+func (c *Client) RenewDownloadURLs(ids []string) error {
+	for len(ids) > 0 {
+		n := len(ids)
+		if n > 50 {
+			n = 50
+		}
+		items, err := c.getMediaByIDs(ids[:n])
+		if err != nil {
+			return err
+		}
+		for _, it := range items {
+			if it.ID != "" && it.URL != "" {
+				c.storeFreshURL(it.ID, it.URL)
+			}
+		}
+		ids = ids[n:]
+	}
+	return nil
+}
+
+// getMediaByIDs consulta varios archivos en una sola llamada (la web pide así las
+// URL de descarga).
+func (c *Client) getMediaByIDs(ids []string) ([]MediaItem, error) {
 	u := fmt.Sprintf("%s/media?action=get&origin=omh,dropbox", c.baseURL)
 	payload := map[string]interface{}{
 		"data": map[string]interface{}{
-			"ids":    []string{mediaID},
+			"ids":    ids,
 			"fields": []string{"name", "size", "url", "etag", "folderid", "modificationdate"},
 		},
 	}
@@ -1682,7 +1704,7 @@ func (c *Client) GetMediaByID(mediaID string) (*MediaItem, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("get media failed (HTTP %d, id=%s): %s", resp.StatusCode, mediaID, string(b))
+		return nil, fmt.Errorf("get media failed (HTTP %d, ids=%v): %s", resp.StatusCode, ids, string(b))
 	}
 
 	var res struct {
@@ -1691,47 +1713,51 @@ func (c *Client) GetMediaByID(mediaID string) (*MediaItem, error) {
 		} `json:"data"`
 		Error interface{} `json:"error"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res); err != nil {
-		return nil, fmt.Errorf("decode get media error (id=%s): %w", mediaID, err)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&res); err != nil {
+		return nil, fmt.Errorf("decode get media error (ids=%v): %w", ids, err)
 	}
 	if res.Error != nil {
-		return nil, fmt.Errorf("API error in get media (id=%s): %v", mediaID, res.Error)
+		return nil, fmt.Errorf("API error in get media (ids=%v): %v", ids, res.Error)
 	}
-	for i := range res.Data.Media {
-		if res.Data.Media[i].ID == mediaID {
-			return &res.Data.Media[i], nil
-		}
-	}
-	return nil, nil
+	return res.Data.Media, nil
 }
 
 func (c *Client) CreateFolder(name string, parentID int64) (*FolderItem, error) {
-	u := fmt.Sprintf("%s/media/folder?action=save", c.baseURL)
-	payload := map[string]interface{}{
-		"data": map[string]interface{}{
-			"name":     name,
-			"parentid": parentID,
-			"magic":    false,
-			"offline":  false,
-		},
-	}
-	bodyBytes, _ := json.Marshal(payload)
-	req, err := http.NewRequest("POST", u, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
+	var respBody []byte
+	var status int
+	if c.officialClient() {
+		var err error
+		respBody, status, err = c.officialFolderSave(officialFolderCreateData(name, parentID, time.Now()))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		u := fmt.Sprintf("%s/media/folder?action=save", c.baseURL)
+		payload := map[string]interface{}{
+			"data": map[string]interface{}{
+				"name":     name,
+				"parentid": parentID,
+				"magic":    false,
+				"offline":  false,
+			},
+		}
+		bodyBytes, _ := json.Marshal(payload)
+		req, err := http.NewRequest("POST", u, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json;charset=UTF-8")
 
-	resp, err := c.DoRequest(req)
-	if err != nil {
-		return nil, err
+		resp, err := c.DoRequest(req)
+		if err != nil {
+			return nil, err
+		}
+		respBody, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		status = resp.StatusCode
 	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-		return nil, fmt.Errorf("create folder failed (%d): %s", resp.StatusCode, string(respBody))
+	if status != http.StatusOK && status != http.StatusCreated && status != http.StatusNoContent {
+		return nil, fmt.Errorf("create folder failed (%d): %s", status, string(respBody))
 	}
 
 	var res struct {
@@ -1837,6 +1863,15 @@ func (c *Client) UpdateFolder(folderID int64, name string, parentID int64) error
 var ErrFolderUpdatesLimit = errors.New("la carpeta supera el límite de elementos por operación de Movistar Cloud (FOL-1036)")
 
 func (c *Client) DeleteFolder(folderID int64, permanent bool) error {
+	if c.officialClient() && !permanent {
+		// Como la app: media/folder?action=softdelete&id=<id>, cuerpo vacío.
+		err := c.deleteFolderLegacy(folderID, false)
+		if err == nil || errors.Is(err, ErrFolderUpdatesLimit) {
+			return err
+		}
+		logOfficialFallback("Borrado de la carpeta", folderID, err)
+		return c.deleteFolderModern(folderID, false)
+	}
 	err := c.deleteFolderModern(folderID, permanent)
 	if err == nil || errors.Is(err, ErrFolderUpdatesLimit) {
 		return err
@@ -1945,10 +1980,13 @@ func (c *Client) deleteFolderLegacy(folderID int64, permanent bool) error {
 // Comprobado con O2 Cloud subiendo y moviendo archivos reales de cada formato:
 //   - audio:   mp3, m4a (AAC y ALAC), wav
 //   - vídeo:   mp4
-//   - imagen:  jpg, jpeg, png, gif, webp, bmp, tif, tiff
+//   - imagen:  jpg, jpeg, png, gif, webp, bmp, tif, tiff y heic (la app oficial de
+//     Windows sube el HEIC con upload/picture; capturado el 18/11/2026)
 //   - genérico (la app no los trata como multimedia): aac, ogg, opus, wma, aiff, flac,
-//     mkv, mov, m4v, 3gp, avi, webm, wmv, mpg, ts, flv, heic, heif, avif, svg y
-//     cualquier otro.
+//     mkv, mov, m4v, 3gp, avi, webm, wmv, mpg, ts, flv, avif, svg y cualquier otro.
+//   - heif también es genérico: O2 rechaza un .heif como imagen al registrarlo, por la
+//     extensión, aunque sea una foto real (MED-1050 en save-metadata), y como genérico
+//     lo guarda intacto (comprobado el 20/11/2026).
 //
 // Si una extensión clasificada como multimedia resultara genérica para SAPI,
 // UpdateMedia recurre a la operación genérica.
@@ -1968,10 +2006,32 @@ func mediaKindForName(name string) string {
 		return "audio"
 	case "mp4":
 		return "video"
-	case "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff":
+	case "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic":
 		return "picture"
 	}
 	return "file"
+}
+
+// IsGalleryMediaName indica si el nombre corresponde a una foto o vídeo admitido
+// para subir directamente a la Galería virtual (sin carpeta).
+func IsGalleryMediaName(name string) bool {
+	return galleryKindForName(name) != ""
+}
+
+func galleryKindForName(name string) string {
+	ext := strings.ToLower(name)
+	if i := strings.LastIndex(ext, "."); i >= 0 {
+		ext = ext[i+1:]
+	} else {
+		return ""
+	}
+	switch ext {
+	case "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic":
+		return "picture"
+	case "mp4", "mov", "m4v", "3gp", "avi", "mkv":
+		return "video"
+	}
+	return ""
 }
 
 // mediaMoveRetries y mediaMoveRetryDelay controlan los reintentos cuando SAPI todavía
@@ -2004,8 +2064,22 @@ var (
 // (POST /media?action=get-validation-status, el que consulta la web tras subir).
 // "V" y "A" indican que aún se está validando.
 func (c *Client) MediaValidationStatus(mediaID string) (string, error) {
+	return c.mediaValidationStatus(mediaID, 0)
+}
+
+// mediaValidationStatus consulta el estado; con folderID, el cuerpo es el de la app
+// de escritorio: {"data":{"ids":[{"folder_id":…,"id":…}]}}.
+func (c *Client) mediaValidationStatus(mediaID string, folderID int64) (string, error) {
 	u := fmt.Sprintf("%s/media?action=get-validation-status", c.baseURL)
-	body, _ := json.Marshal(map[string]interface{}{"data": map[string]interface{}{"ids": []map[string]string{{"id": mediaID}}}})
+	entry := map[string]interface{}{"id": mediaID}
+	if folderID > 0 {
+		if n, err := strconv.ParseInt(mediaID, 10, 64); err == nil {
+			entry = map[string]interface{}{"folder_id": folderID, "id": n}
+		} else {
+			entry["folder_id"] = folderID
+		}
+	}
+	body, _ := json.Marshal(map[string]interface{}{"data": map[string]interface{}{"ids": []map[string]interface{}{entry}}})
 	req, err := http.NewRequest("POST", u, bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -2036,15 +2110,23 @@ func (c *Client) MediaValidationStatus(mediaID string) (string, error) {
 			return it.Status, nil
 		}
 	}
-	return "", fmt.Errorf("validation status: sin datos de %s", mediaID)
+	return "", fmt.Errorf("%w: %s", errValidationNoData, mediaID)
 }
+
+// errValidationNoData: O2 no devuelve el estado de ese ID (ya no existe: borrado o
+// sustituido).
+var errValidationNoData = errors.New("validation status: sin datos")
 
 // waitMediaValidated espera a que el archivo deje de estar en validación. Devuelve
 // false si no se pudo saber o se agotó la espera.
 func (c *Client) waitMediaValidated(mediaID string) bool {
+	return c.waitMediaValidatedIn(mediaID, 0)
+}
+
+func (c *Client) waitMediaValidatedIn(mediaID string, folderID int64) bool {
 	deadline := time.Now().Add(mediaValidationMaxWait)
 	for {
-		st, err := c.MediaValidationStatus(mediaID)
+		st, err := c.mediaValidationStatus(mediaID, folderID)
 		if err != nil {
 			return false
 		}
@@ -2055,6 +2137,28 @@ func (c *Client) waitMediaValidated(mediaID string) bool {
 			return false
 		}
 		time.Sleep(mediaValidationPoll)
+	}
+}
+
+// WaitMediaValidated espera, como la app tras subir, a que O2 dé por validado un
+// archivo recién subido (get-validation-status deja de devolver "V"/"A"), hasta max o
+// hasta que se cancele ctx (el cliente se fue). Devuelve true si quedó validado.
+func (c *Client) WaitMediaValidated(ctx context.Context, mediaID string, folderID int64, max time.Duration) bool {
+	deadline := time.Now().Add(max)
+	for {
+		st, err := c.mediaValidationStatus(mediaID, folderID)
+		if err != nil {
+			return false // no se sabe (o ya no existe): la comprobación de después decide
+		}
+		if st != "V" && st != "A" {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		if !sleepCtx(ctx, mediaValidationPoll) {
+			return false
+		}
 	}
 }
 
@@ -2075,6 +2179,14 @@ func mediaMoveDelay(attempt int) time.Duration {
 // archivo guardado) y, si falla, del nuevo y de la genérica. Si SAPI aún está validando
 // el archivo (MED-1017) se reintenta. Devuelve error si ninguna operación lo confirma.
 func (c *Client) UpdateMedia(mediaID, currentName, newName string, folderID int64) error {
+	return c.updateMediaKinds(mediaID, currentName, newName, func(kind string) error {
+		return c.saveMediaMetadata(kind, mediaID, newName, folderID)
+	})
+}
+
+// updateMediaKinds prueba save con el tipo deducido del nombre actual, del nuevo y
+// el genérico, esperando a la validación si SAPI responde MED-1017.
+func (c *Client) updateMediaKinds(mediaID, currentName, newName string, save func(kind string) error) error {
 	var kinds []string
 	for _, k := range []string{mediaKindForName(currentName), mediaKindForName(newName), "file"} {
 		dup := false
@@ -2092,7 +2204,7 @@ func (c *Client) UpdateMedia(mediaID, currentName, newName string, folderID int6
 	for i, kind := range kinds {
 		var err error
 		for attempt := 0; ; attempt++ {
-			err = c.saveMediaMetadata(kind, mediaID, newName, folderID)
+			err = save(kind)
 			if err == nil || !strings.Contains(err.Error(), "MED-1017") || attempt >= mediaMoveRetries {
 				break
 			}
@@ -2130,7 +2242,7 @@ func (c *Client) saveMediaMetadata(kind, mediaID, name string, folderID int64) e
 	u := fmt.Sprintf("%s/upload/%s?action=save-metadata", c.baseURL, kind)
 	data := map[string]interface{}{"id": mediaID}
 	if name != "" {
-		data["name"] = name
+		data["name"] = toCloudName(name)
 	}
 	if folderID != 0 {
 		data["folderid"] = folderID
@@ -2216,6 +2328,13 @@ func (c *Client) DeleteFile(mediaID string, nameOrKind ...string) error {
 	if len(nameOrKind) > 0 {
 		targetKind = mediaKindForName(nameOrKind[0])
 	}
+	// Perfil desktop: primero la llamada de la app (media?action=softdelete&id=, sin
+	// cuerpo); si la rechazara, la operación por tipo.
+	officialFirst := c.officialClient()
+	fallbackKind := ""
+	if officialFirst {
+		fallbackKind, targetKind = targetKind, ""
+	}
 
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -2300,9 +2419,15 @@ func (c *Client) DeleteFile(mediaID string, nameOrKind ...string) error {
 				return nil
 			}
 			lastErr = fmt.Errorf("delete file API error: %s (%s)", res.Error.Message, res.Error.Code)
-			if targetKind != "" {
+			if targetKind != "" && !officialFirst {
 				logger.Log("[SAPI] ↪ Borrado de '%s' rechazado con media/%s (%s); se usa la llamada genérica.", mediaID, targetKind, res.Error.Code)
 				targetKind = ""
+				attempt--
+				continue
+			}
+			if targetKind == "" && fallbackKind != "" {
+				logOfficialFallback("Borrado del archivo", mediaID, lastErr)
+				targetKind, fallbackKind = fallbackKind, ""
 				attempt--
 				continue
 			}
@@ -2311,9 +2436,15 @@ func (c *Client) DeleteFile(mediaID string, nameOrKind ...string) error {
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			lastErr = fmt.Errorf("delete file failed (%d): %s", resp.StatusCode, bStr)
-			if targetKind != "" {
+			if targetKind != "" && !officialFirst {
 				logger.Log("[SAPI] ↪ Borrado de '%s' rechazado con media/%s (%d); se usa la llamada genérica.", mediaID, targetKind, resp.StatusCode)
 				targetKind = ""
+				attempt--
+				continue
+			}
+			if targetKind == "" && fallbackKind != "" {
+				logOfficialFallback("Borrado del archivo", mediaID, lastErr)
+				targetKind, fallbackKind = fallbackKind, ""
 				attempt--
 				continue
 			}
@@ -2329,6 +2460,15 @@ func (c *Client) DeleteFile(mediaID string, nameOrKind ...string) error {
 // modificación del archivo en la nube (p. ej. la original, recibida vía X-OC-Mtime);
 // si es cero, se usa la hora actual.
 func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int64, folderID int64, mimeType string, existingMediaID string, modTime time.Time) (*MediaItem, error) {
+	if existingMediaID != "" && size == 0 {
+		return nil, ErrEmptyOverwrite
+	}
+	if c.officialClient() {
+		return c.uploadOfficial(officialUpload{
+			name: fileName, reader: reader, size: size, folderID: folderID,
+			mime: mimeType, existing: existingMediaID, modTime: modTime,
+		})
+	}
 	c.mu.RLock()
 	uploadEndpoint := fmt.Sprintf("%s/sapi/upload?action=save", c.uploadURL)
 	c.mu.RUnlock()
@@ -2346,12 +2486,14 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 	}
 
 	metaData := map[string]interface{}{
-		"name":             fileName,
+		"name":             toCloudName(fileName),
 		"size":             size,
 		"modificationdate": modRFC,
 		"creationdate":     nowRFC,
 		"contenttype":      mimeType,
-		"folderid":         folderID,
+	}
+	if folderID > 0 {
+		metaData["folderid"] = folderID
 	}
 	if existingMediaID != "" {
 		metaData["id"] = existingMediaID
@@ -2372,58 +2514,47 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 			_, _ = seeker.Seek(0, io.SeekStart)
 		}
 
-		pr, pw := io.Pipe()
-		mpw := multipart.NewWriter(pw)
-
-		go func() {
-			var writeErr error
-			defer func() {
-				if writeErr != nil {
-					_ = pw.CloseWithError(writeErr)
-				} else {
-					_ = mpw.Close()
-					_ = pw.Close()
-				}
-			}()
-
-			// 1. Part: data
-			partData, err := mpw.CreateFormField("data")
-			if err != nil {
-				writeErr = err
-				return
-			}
-			if _, err := partData.Write(metaBytes); err != nil {
-				writeErr = err
-				return
-			}
-
-			// 2. Part: file
-			partFile, err := mpw.CreateFormFile("file", fileName)
-			if err != nil {
-				writeErr = err
-				return
-			}
-			if _, err := io.Copy(partFile, reader); err != nil {
-				writeErr = err
-				return
-			}
-		}()
-
-		req, err := http.NewRequest("POST", uploadEndpoint, pr)
+		// Siempre en flujo «chunked», sin Content-Length: así Movistar rechaza al
+		// instante (MED-1048) lo que pasa del tamaño que permite a la cuenta. Con
+		// Content-Length lee el principio y se queda callado (subida colgada; medido
+		// el 19/11/2026), y no hay forma de detectar el límite.
+		body, length, ctype, closeBody := uploadBody(metaBytes, toCloudName(fileName), reader, -1)
+		// Si Movistar deja de leer la subida (se queda callado), se corta a los
+		// uploadStallTimeout y cuenta como rechazo por tamaño.
+		ctx, cancel := context.WithCancel(context.Background())
+		watched := newStallReader(body, uploadStallTimeout, cancel)
+		req, err := http.NewRequestWithContext(ctx, "POST", uploadEndpoint, watched)
 		if err != nil {
-			_ = pr.Close()
+			watched.stop()
+			cancel()
+			closeBody()
 			return nil, err
 		}
-		req.Header.Set("Content-Type", mpw.FormDataContentType())
+		if length >= 0 {
+			req.ContentLength = length
+		}
+		req.Header.Set("Content-Type", ctype)
 
 		resp, err := c.DoRequest(req)
-		_ = pr.Close()
+		stalled := watched.stop()
+		closeBody()
+		if stalled {
+			cancel()
+			logger.Log("[SAPI] ⚠️ Movistar dejó de leer la subida de '%s' (%.2f MB) durante %s: se corta (el cliente la reintenta).", fileName, float64(size)/(1024*1024), uploadStallTimeout)
+			noteUploadStall(size, time.Now())
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, fmt.Errorf("upload stalled: Movistar dejó de leer durante %s", uploadStallTimeout)
+		}
 		if err != nil {
+			cancel()
 			return nil, err
 		}
 
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
+		cancel()
 		bStr := string(b)
 
 		// MED-1017 check: Media is being validated asynchronously (~4-10s)
@@ -2434,7 +2565,7 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 				time.Sleep(backoff)
 				continue
 			}
-			return nil, fmt.Errorf("upload failed: still in async validation (MED-1017) after %d retries: %s", maxRetries, bStr)
+			return nil, fmt.Errorf("upload failed: still in async validation (MED-1017) after %d retries: %s", maxRetries, summarizeHTTPErrorBody(b))
 		}
 
 		// Manejo de retroceso ante HTTP 429 (Too Many Requests) o errores 5xx de servidor
@@ -2448,10 +2579,10 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 				jitter := time.Duration((time.Now().UnixNano()%400)+100) * time.Millisecond
 				sleepDur := backoff + jitter
 				logger.Log("[SAPI] ⏳ Subida pausada por rate limit o error de servidor (HTTP %d). Reintentando en %v (%d/%d)...", resp.StatusCode, sleepDur, attempt+1, maxRetries)
-				c.sleep(sleepDur)
+				time.Sleep(sleepDur)
 				continue
 			}
-			return nil, fmt.Errorf("upload failed: rate limited or server error (HTTP %d) after %d retries: %s", resp.StatusCode, maxRetries, bStr)
+			return nil, fmt.Errorf("upload failed: rate limited or server error (HTTP %d) after %d retries: %s", resp.StatusCode, maxRetries, summarizeHTTPErrorBody(b))
 		}
 
 		// 408: el host de subida cerró una conexión keep-alive obsoleta
@@ -2468,7 +2599,28 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 				time.Sleep(backoff)
 				continue
 			}
-			return nil, fmt.Errorf("upload failed: request timeout (HTTP 408) after %d retries: %s", maxRetries, bStr)
+			return nil, fmt.Errorf("upload failed: request timeout (HTTP 408) after %d retries: %s", maxRetries, summarizeHTTPErrorBody(b))
+		}
+
+		// 401: doRequestLocked no puede reintentar un cuerpo en flujo (io.Pipe), pero ya renovó
+		// la sesión o capturó credenciales rotadas; rebobinamos y reintentamos si es replayable.
+		if resp.StatusCode == http.StatusUnauthorized {
+			if attempt < maxRetries && canRetry && c.HasCredentials() {
+				if attempt > 0 && !c.IsSessionExpired() {
+					c.refreshSessionWithMode(true)
+				}
+				if !c.IsSessionExpired() {
+					c.httpClient.CloseIdleConnections()
+					backoff := 250 * time.Millisecond
+					if attempt > 0 {
+						backoff = time.Duration(attempt) * time.Second
+					}
+					logger.Log("[SAPI] 🔄 Subida de '%s' recibió HTTP 401; reintentando con sesión renovada (%d/%d)...", fileName, attempt+1, maxRetries)
+					time.Sleep(backoff)
+					continue
+				}
+			}
+			return nil, fmt.Errorf("upload failed (%d): %s", resp.StatusCode, summarizeHTTPErrorBody(b))
 		}
 
 		if resp.StatusCode == http.StatusRequestEntityTooLarge || strings.Contains(bStr, "MED-1020") {
@@ -2476,7 +2628,7 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 		}
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-			return nil, fmt.Errorf("upload failed (%d): %s", resp.StatusCode, bStr)
+			return nil, fmt.Errorf("upload failed (%d): %s", resp.StatusCode, summarizeHTTPErrorBody(b))
 		}
 
 		var res struct {
@@ -2510,6 +2662,11 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 			return nil, fmt.Errorf("upload failed: still in async validation (MED-1017) after %d retries: %s", maxRetries, bStr)
 		}
 
+		if res.Error != nil && res.Error.Code == "MED-1048" && UploadRejected != nil {
+			// Movistar lo usa también para rechazar subidas por encima del tamaño que
+			// permite a la cuenta (p. ej. 100 MiB tras mucho volumen).
+			UploadRejected(size)
+		}
 		if res.Error != nil && (res.Error.Code == "MED-1048" || res.Error.Code == "PAPI-0000") {
 			if attempt < maxRetries && canRetry {
 				c.httpClient.CloseIdleConnections()
@@ -2539,12 +2696,16 @@ func (c *Client) UploadFileToFolder(fileName string, reader io.Reader, size int6
 		if cloudName == "" {
 			cloudName = res.Data.Name
 		}
+		cloudName = fromCloudName(cloudName)
 
 		// Corregir sufijo ' (1)' si la nube lo añadió
 		if finalID != "" && cloudName != "" && cloudName != fileName && strings.Contains(cloudName, " (") {
 			_ = c.UpdateMedia(finalID, cloudName, fileName, folderID)
 		}
 
+		if UploadAccepted != nil {
+			UploadAccepted(size)
+		}
 		return &MediaItem{
 			ID:               finalID,
 			Name:             fileName,
@@ -2567,11 +2728,18 @@ func (c *Client) DownloadFileStreamRange(item MediaItem, offset int64) (io.ReadC
 	if item.ID == "" || strings.HasPrefix(item.ID, "virtual:") {
 		return c.downloadRange(item, offset)
 	}
-	// Las URL de descarga van firmadas y caducan (tanto en modo normal como en modo web).
-	// Se usa la última URL renovada de ese archivo y, si la descarga falla, se pide una
-	// URL nueva por ID y se reintenta una vez (salvo si el WAF ya está en pausa).
-	if u, ok := c.freshURLs.Load(item.ID); ok {
-		item.URL = u.(string)
+	// Las URL de descarga van firmadas y caducan, y las del listado (guardadas en la
+	// base local) pueden tener horas. Como la web (getDownloadItemURL → getMediaById),
+	// antes de descargar se pide la URL de ese archivo; se reutiliza solo para las
+	// lecturas por rangos que sigan (DOWNLOAD_URL_MAX_AGE). Si aun así falla, se pide
+	// otra y se reintenta una vez (salvo si el WAF ya está en pausa).
+	listed := item.URL // la del listado, por si la recién pedida no sirve
+	if u, ok := c.FreshDownloadURL(item.ID); ok {
+		item.URL = u
+	} else if !c.urlLookupFailedRecently(item.ID) {
+		if fresh, ferr := c.GetMediaByID(item.ID); ferr == nil && fresh != nil && fresh.URL != "" {
+			item.URL = fresh.URL
+		}
 	}
 	rc, err := c.downloadRange(item, offset)
 	if err == nil {
@@ -2582,13 +2750,57 @@ func (c *Client) DownloadFileStreamRange(item MediaItem, offset int64) (io.ReadC
 	}
 	fresh, ferr := c.GetMediaByID(item.ID)
 	if ferr != nil || fresh == nil || fresh.URL == "" || fresh.URL == item.URL {
+		if listed != "" && listed != item.URL {
+			logger.Log("[SAPI] 🔄 Descarga de '%s' (byte %d) fallida con la URL pedida (%v); se prueba la del listado.", item.Name, offset, err)
+			item.URL = listed
+			if rc, lerr := c.downloadRange(item, offset); lerr == nil {
+				return rc, nil
+			}
+		}
 		logger.Log("[SAPI] ⚠️ Descarga de '%s' (byte %d) fallida: %v; sin URL nueva disponible.", item.Name, offset, err)
 		return nil, err
 	}
 	logger.Log("[SAPI] 🔄 Descarga de '%s' (byte %d) fallida (%v); reintentando con URL de descarga renovada.", item.Name, offset, err)
-	c.freshURLs.Store(item.ID, fresh.URL)
+	c.storeFreshURL(item.ID, fresh.URL)
 	item.URL = fresh.URL
 	return c.downloadRange(item, offset)
+}
+
+// freshURL es una URL de descarga y cuándo se pidió.
+type freshURL struct {
+	url string
+	at  time.Time
+}
+
+// freshURLMaxAge es cuánto se reutiliza una URL de descarga pedida
+// (DOWNLOAD_URL_MAX_AGE, por defecto 1h): duran unas horas.
+func freshURLMaxAge() time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv("DOWNLOAD_URL_MAX_AGE"))); err == nil && d > 0 {
+		return d
+	}
+	return time.Hour
+}
+
+func (c *Client) urlLookupFailedRecently(id string) bool {
+	v, ok := c.urlLookupFailed.Load(id)
+	return ok && time.Since(v.(time.Time)) < time.Minute
+}
+
+func (c *Client) storeFreshURL(id, u string) {
+	c.freshURLs.Store(id, freshURL{url: u, at: time.Now()})
+}
+
+// FreshDownloadURL devuelve la URL de descarga de id si se pidió hace poco.
+func (c *Client) FreshDownloadURL(id string) (string, bool) {
+	v, ok := c.freshURLs.Load(id)
+	if !ok {
+		return "", false
+	}
+	f := v.(freshURL)
+	if time.Since(f.at) > freshURLMaxAge() {
+		return "", false
+	}
+	return f.url, true
 }
 
 func (c *Client) downloadRange(item MediaItem, offset int64) (io.ReadCloser, error) {
@@ -2722,4 +2934,169 @@ func isDefiniteBinaryFile(name string) bool {
 	default:
 		return false
 	}
+}
+
+// MediaDiagnostics devuelve, sin interpretar, lo que SAPI dice de un archivo (la
+// consulta por ID de la web con todos los campos útiles) y su estado de validación.
+// Solo lectura, para diagnosticar archivos sin URL de descarga.
+func (c *Client) MediaDiagnostics(mediaID string) (map[string]interface{}, error) {
+	out := map[string]interface{}{"id": mediaID}
+	u := fmt.Sprintf("%s/media?action=get&origin=omh,dropbox", c.baseURL)
+	payload, _ := json.Marshal(map[string]interface{}{"data": map[string]interface{}{
+		"ids":    []string{mediaID},
+		"fields": []string{"name", "size", "url", "viewurl", "etag", "folderid", "creationdate", "modificationdate", "status", "mediatype", "contenttype", "videometadata", "thumbnails", "origin", "exported", "shared"},
+	}})
+	req, err := http.NewRequest("POST", u, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
+	resp, err := c.DoRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	out["get_http"] = resp.StatusCode
+	var raw interface{}
+	if json.Unmarshal(b, &raw) == nil {
+		out["get"] = raw
+	} else {
+		out["get"] = string(b)
+	}
+	if st, err := c.MediaValidationStatus(mediaID); err != nil {
+		out["validation_error"] = err.Error()
+	} else {
+		out["validation_status"] = st
+	}
+	return out, nil
+}
+
+// UploadRejected y UploadAccepted, si se fijan, reciben el tamaño de cada subida
+// rechazada con MED-1048 o aceptada (ajuste automático del tamaño de trozo).
+var (
+	UploadRejected func(size int64)
+	UploadAccepted func(size int64)
+)
+
+// uploadBody arma el formulario de una subida (campo «data» con los metadatos y el
+// archivo). Con size >= 0 devuelve su longitud exacta para enviarla con
+// Content-Length (cabeceras + archivo + cierre, con el archivo en flujo detrás); con
+// size < 0 lo genera sobre una tubería (longitud -1, «chunked»). UploadFileToFolder
+// usa siempre «chunked» (ver allí por qué).
+func uploadBody(metaBytes []byte, fileName string, reader io.Reader, size int64) (io.Reader, int64, string, func()) {
+	if size >= 0 {
+		var head bytes.Buffer
+		mpw := multipart.NewWriter(&head)
+		if pd, err := mpw.CreateFormField("data"); err == nil {
+			_, _ = pd.Write(metaBytes)
+		}
+		_, _ = mpw.CreateFormFile("file", fileName)
+		headBytes := append([]byte(nil), head.Bytes()...)
+		head.Reset()
+		_ = mpw.Close() // escribe solo el cierre: «\r\n--límite--\r\n»
+		tail := append([]byte(nil), head.Bytes()...)
+		length := int64(len(headBytes)) + size + int64(len(tail))
+		body := io.MultiReader(bytes.NewReader(headBytes), io.LimitReader(reader, size), bytes.NewReader(tail))
+		return body, length, mpw.FormDataContentType(), func() {}
+	}
+	pr, pw := io.Pipe()
+	mpw := multipart.NewWriter(pw)
+	go func() {
+		var writeErr error
+		defer func() {
+			if writeErr != nil {
+				_ = pw.CloseWithError(writeErr)
+			} else {
+				_ = mpw.Close()
+				_ = pw.Close()
+			}
+		}()
+		partData, err := mpw.CreateFormField("data")
+		if err != nil {
+			writeErr = err
+			return
+		}
+		if _, err := partData.Write(metaBytes); err != nil {
+			writeErr = err
+			return
+		}
+		partFile, err := mpw.CreateFormFile("file", fileName)
+		if err != nil {
+			writeErr = err
+			return
+		}
+		if _, err := io.Copy(partFile, reader); err != nil {
+			writeErr = err
+			return
+		}
+	}()
+	return pr, -1, mpw.FormDataContentType(), func() { _ = pr.Close() }
+}
+
+// uploadStallTimeout es cuánto puede pasar Movistar sin leer una subida antes de
+// cortarla (con datos listos para enviar: si es el cliente el que no manda, no cuenta).
+var uploadStallTimeout = 60 * time.Second
+
+// stallReader vigila que quien lee el cuerpo (la conexión con Movistar) siga
+// leyendo. Si pasa timeout sin pedir más datos y no hay ninguna lectura esperando al
+// origen, llama a onStall (cancela la petición).
+type stallReader struct {
+	r       io.Reader
+	mu      sync.Mutex
+	last    time.Time
+	reading bool
+	ended   bool // cuerpo enviado entero: lo que tarde la respuesta no cuenta
+	stalled bool
+	done    chan struct{}
+	once    sync.Once
+}
+
+func newStallReader(r io.Reader, timeout time.Duration, onStall func()) *stallReader {
+	s := &stallReader{r: r, last: time.Now(), done: make(chan struct{})}
+	go func() {
+		t := time.NewTicker(timeout / 6)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.done:
+				return
+			case <-t.C:
+				s.mu.Lock()
+				idle := !s.reading && !s.ended && time.Since(s.last) > timeout
+				if idle {
+					s.stalled = true
+				}
+				s.mu.Unlock()
+				if idle {
+					onStall()
+					return
+				}
+			}
+		}
+	}()
+	return s
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	s.reading = true
+	s.mu.Unlock()
+	n, err := s.r.Read(p)
+	s.mu.Lock()
+	s.reading = false
+	s.last = time.Now()
+	if err != nil {
+		s.ended = true
+	}
+	s.mu.Unlock()
+	return n, err
+}
+
+// stop termina la vigilancia y dice si la subida se cortó por quedarse parada.
+func (s *stallReader) stop() bool {
+	s.once.Do(func() { close(s.done) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stalled
 }

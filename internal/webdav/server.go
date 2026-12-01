@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -28,6 +29,9 @@ import (
 )
 
 var (
+	// Cuotas que ya traiga la respuesta (p. ej. el rclone interno, que sin datos
+	// anuncia 1 PiB libre): se sustituyen por las de la cuenta.
+	anyQuotaRegex   = regexp.MustCompile(`(?is)<[dD]:quota-(available|used)-bytes>[^<]*</[dD]:quota-(available|used)-bytes>`)
 	emptyQuotaRegex = regexp.MustCompile(`(?i)<[dD]:quota-(available|used)-bytes(\s*/>|>\s*</[dD]:quota-(available|used)-bytes>)`)
 	empty404Regex   = regexp.MustCompile(`(?i)<[dD]:propstat>\s*<[dD]:prop>\s*</[dD]:prop>\s*<[dD]:status>HTTP/1\.1 404 Not Found</[dD]:status>\s*</[dD]:propstat>`)
 	re200Upper      = regexp.MustCompile(`(?i)</D:prop>\s*<D:status>HTTP/1\.1 200 OK</D:status>`)
@@ -93,6 +97,21 @@ func (b *bufferedResponse) Write(p []byte) (int, error) {
 	return b.body.Write(p)
 }
 
+const (
+	browserLoginPath    = "/__login"
+	browserLogoutPath   = "/__logout"
+	browserStaticPrefix = "/__static/"
+)
+
+// BrowserAuth permite compartir la sesión web y el formulario de login del
+// panel WebUI (:5000) con la vista web integrada en el servidor WebDAV (:5050).
+type BrowserAuth struct {
+	ValidateCookie func(r *http.Request) bool
+	HandleLogin    http.HandlerFunc
+	HandleLogout   http.HandlerFunc
+	HandleStatic   http.Handler
+}
+
 type Server struct {
 	handler        *webdav.Handler
 	fs             *MovistarFS
@@ -101,10 +120,52 @@ type Server struct {
 	authCfg        config.AuthConfig
 	rateLimiter    *config.AuthRateLimiter
 	ntlmAuth       *config.NTLMAuthenticator
+	browserAuth    *BrowserAuth
 	connIDs        map[net.Conn]string // conexión TCP -> id, para ligar la auth NTLM a la conexión real
 	connMu         sync.Mutex
 	activeWG       sync.WaitGroup
 	duplicatiStore *DuplicatiProbeStore
+}
+
+// SetBrowserAuth enlaza la autenticación por sesión web compartida con el panel WebUI.
+func (s *Server) SetBrowserAuth(ba *BrowserAuth) {
+	if s != nil {
+		s.browserAuth = ba
+	}
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, "PROPFIND":
+		return false
+	default:
+		return true
+	}
+}
+
+func isSameOriginBrowserRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host) || (fwdHost != "" && strings.EqualFold(u.Host, fwdHost))
+	}
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		if u, err := url.Parse(referer); err == nil && u.Host != "" {
+			return strings.EqualFold(u.Host, r.Host) || (fwdHost != "" && strings.EqualFold(u.Host, fwdHost))
+		}
+	}
+	return true
 }
 
 // connSeq genera un identificador único por cada conexión TCP aceptada.
@@ -142,8 +203,9 @@ func NewServerWithAuth(client *sapi.Client, authCfg config.AuthConfig, metaStore
 		FileSystem: fs,
 		LockSystem: lockSys,
 		Logger: func(r *http.Request, err error) {
-			if err != nil && !errors.Is(err, ErrUploadTooLarge) && !isExpectedNotFound(r.Method, err) {
+			if err != nil && !errors.Is(err, ErrUploadTooLarge) && !errors.Is(err, ErrUploadUnsupported) && !isExpectedNotFound(r.Method, err) {
 				logger.Log("[WebDAV] ❌ Error en %s %s: %v", r.Method, r.URL.Path, err)
+				noteRequestError(r.Method, err, time.Now())
 			}
 		},
 	}
@@ -181,7 +243,6 @@ func (s *Server) shouldOfferNTLM(r *http.Request) bool {
 	// "auto" (por defecto): solo a clientes Windows nativos o que ya envíen NTLM
 	return isWindowsClient(r) || config.IsNTLMHeader(r.Header.Get("Authorization"))
 }
-
 
 func (s *Server) InvalidateCache() {
 	if s.fs != nil {
@@ -314,10 +375,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if isPropfind {
 			logger.Log("[WebDAV] ⚡ %s -> %s %s [Depth: %s] => %d (%d responses, %d bytes, %v)",
-				clientIP, method, urlPath, depth, code, lw.propfindResponses, lw.bytesWritten, dur)
+				clientIP, method, logName(urlPath), depth, code, lw.propfindResponses, lw.bytesWritten, dur)
 		} else {
 			logger.Log("[WebDAV] ⚡ %s -> %s %s => %d (%d bytes, %v)",
-				clientIP, method, urlPath, code, lw.bytesWritten, dur)
+				clientIP, method, logName(urlPath), code, lw.bytesWritten, dur)
+		}
+
+		// Una subida fallida se apunta en la copia del cliente a la que pertenece (si
+		// alguna informa por ClientCopyPath), para desglosarla en su aviso.
+		if method == "PUT" && code >= 400 && code != http.StatusUnauthorized {
+			RecordUploadFailure(urlPath, fmt.Sprintf("%d %s", code, http.StatusText(code)))
 		}
 
 		if code == http.StatusNotFound && (method == "PROPFIND" || method == "GET") && logger.IsDebugEnabled() {
@@ -341,64 +408,55 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lw.Header().Set("MS-Author-Via", "DAV")
 	}
 
-	// 1. Validación Basic Auth / NTLMv2 y rate-limit por IP (salvo OPTIONS sin credenciales para discovery)
+	// 0. Rutas reservadas para compartir el login/logout web y estáticos del Dashboard (:5000 -> :5050)
+	if s.browserAuth != nil {
+		if urlPath == browserLoginPath && s.browserAuth.HandleLogin != nil {
+			s.browserAuth.HandleLogin(lw, r)
+			return
+		}
+		if urlPath == browserLogoutPath && s.browserAuth.HandleLogout != nil {
+			s.browserAuth.HandleLogout(lw, r)
+			return
+		}
+		if strings.HasPrefix(urlPath, browserStaticPrefix) && s.browserAuth.HandleStatic != nil {
+			s.browserAuth.HandleStatic.ServeHTTP(lw, r)
+			return
+		}
+	}
+
+	// 1. Validación por cookie compartida del Dashboard, Basic Auth o NTLMv2
 	if s.authCfg.IsEnabled() {
-		authHeader := r.Header.Get("Authorization")
-		// Identidad de la conexión TCP real (no el par IP:puerto) y si la petición
-		// llega a través de un proxy inverso de confianza. La autenticación NTLM es
-		// por conexión; tras un proxy que agrupa conexiones upstream no puede confiarse.
-		connKey := connIDFromContext(r.Context())
-		viaTrustedProxy := config.RemoteIsTrustedProxy(r)
-		if config.IsNTLMHeader(authHeader) {
-			if s.rateLimiter.IsBlocked(clientIP) {
-				logger.Log("[WebDAV] 🚫 IP bloqueada temporalmente por exceso de fallos de autenticación: %s", clientIP)
-				http.Error(lw, "Too Many Authentication Failures", http.StatusTooManyRequests)
+		cookieAuthed := s.browserAuth != nil && s.browserAuth.ValidateCookie != nil && s.browserAuth.ValidateCookie(r)
+		if cookieAuthed {
+			if isMutatingMethod(method) && !isSameOriginBrowserRequest(r) {
+				http.Error(lw, "Forbidden (CSRF)", http.StatusForbidden)
 				return
 			}
-			challenge, isType1, ntlmUser, ok := s.ntlmAuth.HandleHandshake(connKey, clientIP, authHeader, s.authCfg)
-			if isType1 {
-				if r.Body != nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
-				}
-				lw.Header().Set("WWW-Authenticate", challenge)
-				http.Error(lw, "Unauthorized", http.StatusUnauthorized)
-				return
-			}
-			if !ok {
-				if r.Body != nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
-				}
-				if ntlmUser != "" {
-					s.rateLimiter.RecordFailure(clientIP)
-					logger.Log("[WebDAV] 🔒 Intento de acceso NTLM fallido desde %s (usuario: %s)", clientIP, logger.Mask(ntlmUser))
-				}
-				lw.Header().Set("WWW-Authenticate", `Basic realm="WebDAV"`)
-				if s.shouldOfferNTLM(r) {
-					lw.Header().Add("WWW-Authenticate", "NTLM")
-				}
-				http.Error(lw, "Unauthorized", http.StatusUnauthorized)
-				return
-			}
-			s.rateLimiter.Reset(clientIP)
 		} else {
-			rawUser, cleanUser, pass, hasAuth := config.ParseBasicAuthHeader(authHeader)
-			connAuthed := false
-			if !hasAuth && !viaTrustedProxy && connKey != "" && s.ntlmAuth != nil {
-				_, connAuthed = s.ntlmAuth.IsConnAuthenticated(connKey)
-			}
-			if !connAuthed && (method != "OPTIONS" || hasAuth) {
+			authHeader := r.Header.Get("Authorization")
+			// Identidad de la conexión TCP real (no el par IP:puerto) y si la petición
+			// llega a través de un proxy inverso de confianza. La autenticación NTLM es
+			// por conexión; tras un proxy que agrupa conexiones upstream no puede confiarse.
+			connKey := connIDFromContext(r.Context())
+			viaTrustedProxy := config.RemoteIsTrustedProxy(r)
+			if config.IsNTLMHeader(authHeader) {
 				if s.rateLimiter.IsBlocked(clientIP) {
 					logger.Log("[WebDAV] 🚫 IP bloqueada temporalmente por exceso de fallos de autenticación: %s", clientIP)
 					http.Error(lw, "Too Many Authentication Failures", http.StatusTooManyRequests)
 					return
 				}
-				if !hasAuth || !s.authCfg.Validate(cleanUser, pass) {
-					if r.Body != nil {
-						_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
-					}
-					if hasAuth && (rawUser != "" || pass != "") {
+				challenge, isType1, ntlmUser, ok := s.ntlmAuth.HandleHandshake(connKey, clientIP, authHeader, s.authCfg)
+				if isType1 {
+					drainSmallAuthBody(r)
+					lw.Header().Set("WWW-Authenticate", challenge)
+					http.Error(lw, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
+				if !ok {
+					drainSmallAuthBody(r)
+					if ntlmUser != "" {
 						s.rateLimiter.RecordFailure(clientIP)
-						logger.Log("[WebDAV] 🔒 Intento de acceso fallido desde %s (usuario: %s, %s)", clientIP, logger.Mask(rawUser), config.DescribeCredentialShape(rawUser, pass))
+						logger.Log("[WebDAV] 🔒 Intento de acceso NTLM fallido desde %s (usuario: %s)", clientIP, logger.Mask(ntlmUser))
 					}
 					lw.Header().Set("WWW-Authenticate", `Basic realm="WebDAV"`)
 					if s.shouldOfferNTLM(r) {
@@ -408,12 +466,57 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				s.rateLimiter.Reset(clientIP)
+			} else {
+				rawUser, cleanUser, pass, hasAuth := config.ParseBasicAuthHeader(authHeader)
+				connAuthed := false
+				if !hasAuth && !viaTrustedProxy && connKey != "" && s.ntlmAuth != nil {
+					_, connAuthed = s.ntlmAuth.IsConnAuthenticated(connKey)
+				}
+				if !connAuthed && (method != "OPTIONS" || hasAuth) {
+					if s.rateLimiter.IsBlocked(clientIP) {
+						logger.Log("[WebDAV] 🚫 IP bloqueada temporalmente por exceso de fallos de autenticación: %s", clientIP)
+						http.Error(lw, "Too Many Authentication Failures", http.StatusTooManyRequests)
+						return
+					}
+					if !hasAuth || !s.authCfg.Validate(cleanUser, pass) {
+						// Si entra desde un navegador sin credenciales, redirigimos al login web
+						// del Dashboard en vez de provocar el diálogo Basic Auth del navegador.
+						if !hasAuth && s.browserAuth != nil && s.browserAuth.HandleLogin != nil &&
+							(method == http.MethodGet || method == http.MethodHead) &&
+							strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+							next := path.Clean("/" + urlPath)
+							if next == "" || next == "." {
+								next = "/"
+							}
+							http.Redirect(lw, r, browserLoginPath+"?next="+url.QueryEscape(next), http.StatusSeeOther)
+							return
+						}
+						drainSmallAuthBody(r)
+						if hasAuth && (rawUser != "" || pass != "") {
+							s.rateLimiter.RecordFailure(clientIP)
+							logger.Log("[WebDAV] 🔒 Intento de acceso fallido desde %s (usuario: %s, %s)", clientIP, logger.Mask(rawUser), config.DescribeCredentialShape(rawUser, pass))
+						}
+						lw.Header().Set("WWW-Authenticate", `Basic realm="WebDAV"`)
+						if s.shouldOfferNTLM(r) {
+							lw.Header().Add("WWW-Authenticate", "NTLM")
+						}
+						http.Error(lw, "Unauthorized", http.StatusUnauthorized)
+						return
+					}
+					s.rateLimiter.Reset(clientIP)
+				}
 			}
 		}
 	}
 
 	// Eliminar la cabecera Authorization tras validarla para que x/net/webdav la procese limpiamente
 	r.Header.Del("Authorization")
+
+	// Informe de una copia que hace un cliente con rclone (no es una ruta de la nube).
+	if r.URL.Path == ClientCopyPath {
+		handleClientCopyReport(lw, r)
+		return
+	}
 
 	// Interceptar sondas de prueba de Duplicati (duplicati-access-privileges-test.tmp)
 	// para absorberlas completamente en memoria sin enviar extensiones .tmp a Telefónica SAPI
@@ -423,6 +526,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Nombres de más de 255 caracteres: Movistar Cloud los recortaría sin avisar.
 	if rejectLongNames(lw, r) {
+		return
+	}
+
+	// Política de acceso HTTP sobre la carpeta virtual de la Galería.
+	if s.guardGalleryRequest(lw, r, method, urlPath) {
 		return
 	}
 
@@ -455,6 +563,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Vigilar que el cuerpo llegue entero (ver uploadGuard en fs.go).
 		guard := &uploadGuard{expected: r.ContentLength}
+		// Subidas masivas (p. ej. un script de migración con rclone --header-upload
+		// "X-Upload-Priority: bulk"): ceden los huecos a las demás.
+		guard.bulk = strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Upload-Priority")), "bulk")
 		if r.Body != nil {
 			r.Body = &guardedBody{rc: r.Body, guard: guard}
 		}
@@ -521,8 +632,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// MOVE que solo cambia mayúsculas ("Informe.txt" -> "informe.txt").
+	if method == "MOVE" && s.tryCaseOnlyRename(lw, r) {
+		return
+	}
+
+	// MOVE: si O2 no pudo completarlo por algo pasajero, 503 + Retry-After con el motivo
+	// en vez del 403 de x/net/webdav (ver moveGuard en fs.go).
+	if method == "MOVE" {
+		g := &moveGuard{}
+		mw := &moveStatusInterceptor{ResponseWriter: lw, guard: g}
+		s.handler.ServeHTTP(mw, r.WithContext(context.WithValue(r.Context(), moveGuardKey{}, g)))
+		return
+	}
+
 	// 4. Prevenir doble descarga en GET y sniffing en HEAD pre-configurando Content-Type
 	if method == "GET" || method == "HEAD" {
+		if s.serveGalleryBrowserHTML(lw, r, urlPath) {
+			return
+		}
 		ext := filepath.Ext(urlPath)
 		ct := mime.TypeByExtension(ext)
 		if ct == "" {
@@ -556,6 +684,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.fs != nil {
 			s.fs.MaybeTriggerSync()
 		}
+		r = r.WithContext(withPropfindCache(r.Context()))
 		rw := &responseInterceptor{
 			ResponseWriter: lw,
 			body:           bytes.NewBuffer(nil),
@@ -677,14 +806,69 @@ type putStatusInterceptor struct {
 	exceededFlag *atomic.Bool
 	guard        *uploadGuard
 	wroteHeader  bool
+	retryBody    bool // se respondió 503: el cuerpo es el motivo, no el texto del 405
+	ownBody      bool // se respondió 503 o 415: el cuerpo es el del proxy, no el del 405
 }
 
 func (p *putStatusInterceptor) WriteHeader(statusCode int) {
+	unsupportedMsg := ""
 	if ((p.exceededFlag != nil && p.exceededFlag.Load()) || (p.guard != nil && p.guard.tooLarge.Load())) && statusCode >= 400 {
 		statusCode = http.StatusRequestEntityTooLarge
+	} else if p.guard != nil && p.guard.unsupported.Load() && statusCode >= 400 {
+		// MED-1050: definitivo. Sin Retry-After; 415 no lo reintentan los clientes.
+		h := p.ResponseWriter.Header()
+		h.Del("Content-Length")
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("X-Content-Type-Options", "nosniff")
+		statusCode = http.StatusUnsupportedMediaType
+		unsupportedMsg = "O2 Cloud no admite este archivo: su contenido no corresponde a la extensión (MED-1050). Reintentarlo no lo arreglará.\n"
+	} else if p.guard != nil && p.guard.streamFailed.Load() && statusCode >= 400 {
+		// Subida en flujo sin copia local fallida: 503 para que el cliente (rclone)
+		// la trate como transitoria y la repita, en vez del 405 genérico.
+		p.Header().Set("Retry-After", "5")
+		statusCode = http.StatusServiceUnavailable
+	} else if p.guard != nil && p.guard.retryLater.Load() && statusCode == http.StatusMethodNotAllowed {
+		h := p.ResponseWriter.Header()
+		h.Set("Retry-After", "30")
+		h.Del("Content-Length")
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("X-Content-Type-Options", "nosniff")
+		statusCode = http.StatusServiceUnavailable
+		p.retryBody = true
 	}
 	p.wroteHeader = true
+	p.ownBody = p.retryBody || unsupportedMsg != ""
 	p.ResponseWriter.WriteHeader(statusCode)
+	if unsupportedMsg != "" {
+		_, _ = p.ResponseWriter.Write([]byte(unsupportedMsg))
+	}
+	if p.retryBody {
+		msg := "O2 Cloud no aceptó la subida; reinténtalo en 30 s"
+		if r, ok := p.guard.reason.Load().(string); ok && r != "" {
+			msg += ": " + r
+		}
+		_, _ = p.ResponseWriter.Write([]byte(msg + "\n"))
+	}
+}
+
+// Write descarta el cuerpo del 405 original («Method Not Allowed») cuando se ha
+// respondido 503: ya se escribió el motivo.
+func (p *putStatusInterceptor) Write(b []byte) (int, error) {
+	if p.ownBody {
+		return len(b), nil
+	}
+	return p.ResponseWriter.Write(b)
+}
+
+// WithAccountQuota envuelve la respuesta de un PROPFIND servido por otro (la
+// pasarela del WebDAV público) para que lleve la cuota real de la cuenta, como las
+// del WebDAV en bruto. Llamar a la función devuelta al terminar.
+func (s *Server) WithAccountQuota(w http.ResponseWriter) (http.ResponseWriter, func()) {
+	if s == nil || s.fs == nil {
+		return w, func() {}
+	}
+	rw := &responseInterceptor{ResponseWriter: w, body: &bytes.Buffer{}, fs: s.fs}
+	return rw, rw.flush
 }
 
 type responseInterceptor struct {
@@ -715,13 +899,11 @@ func (r *responseInterceptor) flush() {
 	if strings.Contains(rawXML, "<D:multistatus") || strings.Contains(rawXML, "<d:multistatus") {
 		space := r.fs.GetStorageSpace()
 		usedBytes := space.UsedBytes
-		var availBytes int64 = 10 * 1024 * 1024 * 1024 * 1024 // 10 TB virtual para cuentas Unlimited
+		// Cuentas ilimitadas: siempre 10 TiB libres virtuales (no se resta lo usado,
+		// que puede superar esa cifra).
+		var availBytes int64 = 10 * 1024 * 1024 * 1024 * 1024
 		if !space.NoLimit && space.FreeBytes > 0 {
 			availBytes = space.FreeBytes
-		} else if space.NoLimit {
-			if availBytes > usedBytes {
-				availBytes -= usedBytes
-			}
 		}
 
 		prefix := "D"
@@ -735,26 +917,40 @@ func (r *responseInterceptor) flush() {
 
 		quotaXML := fmt.Sprintf("<%[1]s:quota-available-bytes>%[2]d</%[1]s:quota-available-bytes><%[1]s:quota-used-bytes>%[3]d</%[1]s:quota-used-bytes>", prefix, availBytes, usedBytes)
 
-		// 1. Limpiar cualquier tag vacío de cuota
-		rawXML = emptyQuotaRegex.ReplaceAllString(rawXML, "")
-
-		// 2. Limpiar cualquier <D:propstat> 404 que haya quedado con <D:prop></D:prop> vacío
-		rawXML = empty404Regex.ReplaceAllString(rawXML, "")
-
-		// 3. Inyectar quotaXML SOLO en el primer <response> (el recurso solicitado)
+		// Limpiar e inyectar quotaXML SOLO en el primer <response> (el recurso solicitado).
+		// En restXML solo limpiamos si realmente contiene tags "quota-" (p. ej. PROPFIND con
+		// prop explícita de cuota), evitando copiar/escanear decenas de MB en allprop.
 		if locResp := reResp.FindStringIndex(rawXML); locResp != nil {
 			firstResp := rawXML[:locResp[1]]
 			restXML := rawXML[locResp[1]:]
+
+			firstResp = anyQuotaRegex.ReplaceAllString(firstResp, "")
+			firstResp = emptyQuotaRegex.ReplaceAllString(firstResp, "")
+			firstResp = empty404Regex.ReplaceAllString(firstResp, "")
+
+			if strings.Contains(restXML, "quota-") || strings.Contains(restXML, "QUOTA-") {
+				restXML = anyQuotaRegex.ReplaceAllString(restXML, "")
+				restXML = emptyQuotaRegex.ReplaceAllString(restXML, "")
+				restXML = empty404Regex.ReplaceAllString(restXML, "")
+			}
 
 			if loc200 := re200.FindStringIndex(firstResp); loc200 != nil {
 				firstResp = firstResp[:loc200[0]] + quotaXML + "</" + prefix + ":prop><" + prefix + ":status>HTTP/1.1 200 OK</" + prefix + ":status>" + firstResp[loc200[1]:]
 			} else if idxProp := strings.Index(firstResp, "</"+prefix+":prop>"); idxProp != -1 {
 				firstResp = firstResp[:idxProp] + quotaXML + firstResp[idxProp:]
-			} else {
+			} else if locEnd := reResp.FindStringIndex(firstResp); locEnd != nil {
 				newPropstat := fmt.Sprintf("<%[1]s:propstat><%[1]s:prop>%[2]s</%[1]s:prop><%[1]s:status>HTTP/1.1 200 OK</%[1]s:status></%[1]s:propstat>", prefix, quotaXML)
-				firstResp = firstResp[:locResp[0]] + newPropstat + firstResp[locResp[0]:]
+				firstResp = firstResp[:locEnd[0]] + newPropstat + firstResp[locEnd[0]:]
 			}
-			rawXML = firstResp + restXML
+
+			for k, v := range r.Header() {
+				r.ResponseWriter.Header()[k] = v
+			}
+			r.ResponseWriter.Header().Set("Content-Length", fmt.Sprintf("%d", len(firstResp)+len(restXML)))
+			r.ResponseWriter.WriteHeader(r.statusCode)
+			_, _ = io.WriteString(r.ResponseWriter, firstResp)
+			_, _ = io.WriteString(r.ResponseWriter, restXML)
+			return
 		}
 	}
 
@@ -796,7 +992,7 @@ var implicitLockWait = 10 * time.Second
 func (l *resilientLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
 	tok, err := l.inner.Create(now, details)
 	// Dos peticiones simultáneas sobre la misma ruta (p. ej. dos subidas que crean a
-	// la vez la misma carpeta nueva) chocan con el bloqueo implícito de la
+	// la vez la carpeta de una temporada nueva) chocan con el bloqueo implícito de la
 	// otra: la segunda espera a que acabe la primera en vez de fallar con 423. Los
 	// bloqueos explícitos de un cliente (LOCK, con propietario y caducidad) no esperan.
 	implicit := details.OwnerXML == "" && details.Duration < 0
@@ -908,15 +1104,25 @@ func (l *resilientLockSystem) Confirm(now time.Time, name0, name1 string, condit
 	return release, err
 }
 
-// isExpectedNotFound indica un "no existe" en una consulta: los clientes (rclone,
-// Duplicati...) comprueban si un archivo existe antes de subirlo, y que no exista es
-// lo normal, no un error. En DELETE o MOVE sí se registra.
+// isExpectedNotFound indica un "no existe" que es lo normal, no un error:
+//   - en una consulta: los clientes (rclone, Duplicati...) comprueban si un archivo
+//     existe antes de subirlo;
+//   - en un MKCOL, cuando falta la carpeta padre (409): rclone crea primero la carpeta
+//     más profunda y, si responde 409, crea la de arriba y repite;
+//   - en un DELETE: borrar algo que ya no está deja el mismo resultado, y es lo que
+//     hace rclone tras una subida rechazada (el proxy ya retiró lo creado).
+//
+// En MOVE sí se registra.
 func isExpectedNotFound(method string, err error) bool {
 	if !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
 	switch method {
-	case "PROPFIND", "HEAD", "GET":
+	case "PROPFIND", "HEAD", "GET", "DELETE":
+		return true
+	case "MKCOL":
+		// MKCOL sin carpeta madre responde 409 y el cliente (p. ej. rclone) crea
+		// entonces la madre y lo repite: es parte del protocolo, no un error.
 		return true
 	}
 	return false
@@ -959,4 +1165,122 @@ func (s *Server) rejectWriteDuringWAFBlock(w http.ResponseWriter, method, urlPat
 	w.Header().Set("Retry-After", strconv.Itoa(secs))
 	http.Error(w, fmt.Sprintf("O2 Cloud firewall (WAF) block: %s paused until %s", strings.ToLower(method), until.Local().Format("15:04")), http.StatusServiceUnavailable)
 	return true
+}
+
+func (s *Server) guardGalleryRequest(w http.ResponseWriter, r *http.Request, method, urlPath string) bool {
+	if s == nil || s.fs == nil {
+		return false
+	}
+	cleanPath := path.Clean("/" + urlPath)
+	var dstPath string
+	if method == "MOVE" || method == "COPY" {
+		if u, err := url.Parse(r.Header.Get("Destination")); err == nil && u.Path != "" {
+			dstPath = path.Clean("/" + u.Path)
+		}
+	}
+
+	switch method {
+	case "MKCOL":
+		if s.fs.isGalleryPath(cleanPath) {
+			http.Error(w, "Forbidden: cannot create folders in virtual gallery", http.StatusForbidden)
+			return true
+		}
+	case "MOVE":
+		if s.fs.isGalleryPath(cleanPath) || (dstPath != "" && s.fs.isGalleryPath(dstPath)) {
+			http.Error(w, "Forbidden: cannot move items into or out of virtual gallery", http.StatusForbidden)
+			return true
+		}
+	case "COPY":
+		if dstPath != "" && s.fs.isGalleryPath(dstPath) {
+			http.Error(w, "Forbidden: cannot copy items into virtual gallery", http.StatusForbidden)
+			return true
+		}
+	case "DELETE":
+		if s.fs.isGalleryPath(cleanPath) {
+			if !config.GalleryDelete() {
+				http.Error(w, "Forbidden: gallery delete is disabled (GALLERY_DELETE=false)", http.StatusForbidden)
+				return true
+			}
+			if s.fs.isGalleryVirtualDir(cleanPath) {
+				http.Error(w, "Forbidden: cannot delete virtual gallery directory", http.StatusForbidden)
+				return true
+			}
+		}
+	case "PUT":
+		if s.fs.isGalleryPath(cleanPath) {
+			if !config.GalleryUpload() {
+				http.Error(w, "Forbidden: gallery upload is disabled (GALLERY_UPLOAD=false)", http.StatusForbidden)
+				return true
+			}
+			if strings.HasSuffix(urlPath, "/") || s.fs.isGalleryVirtualDir(cleanPath) {
+				http.Error(w, "Cannot PUT to a collection", http.StatusMethodNotAllowed)
+				return true
+			}
+			if !s.fs.validGalleryUploadPath(cleanPath) {
+				http.Error(w, "Not Found: invalid virtual gallery path", http.StatusNotFound)
+				return true
+			}
+			if !sapi.IsGalleryMediaName(path.Base(cleanPath)) {
+				http.Error(w, "Unsupported Media Type: virtual gallery only accepts photos and videos", http.StatusUnsupportedMediaType)
+				return true
+			}
+			if r.ContentLength == 0 {
+				http.Error(w, "Unsupported Media Type: virtual gallery does not accept empty files", http.StatusUnsupportedMediaType)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// moveStatusInterceptor convierte en 503 + Retry-After el 403 de un MOVE que falló por
+// algo pasajero de O2 (moveGuard), con el motivo en el cuerpo.
+type moveStatusInterceptor struct {
+	http.ResponseWriter
+	guard   *moveGuard
+	ownBody bool
+}
+
+func (m *moveStatusInterceptor) WriteHeader(statusCode int) {
+	if m.guard != nil && m.guard.retryLater.Load() && statusCode == http.StatusForbidden {
+		h := m.ResponseWriter.Header()
+		h.Set("Retry-After", "30")
+		h.Del("Content-Length")
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("X-Content-Type-Options", "nosniff")
+		m.ownBody = true
+		m.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+		reason, _ := m.guard.reason.Load().(string)
+		_, _ = m.ResponseWriter.Write([]byte(reason + "\n"))
+		return
+	}
+	m.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (m *moveStatusInterceptor) Write(b []byte) (int, error) {
+	if m.ownBody {
+		return len(b), nil // el cuerpo es el motivo; se descarta el «Forbidden» de x/net/webdav
+	}
+	return m.ResponseWriter.Write(b)
+}
+
+// drainSmallAuthBody consume cuerpos XML pequeños (p. ej. PROPFIND en NTLM) antes de
+// responder 401 para mantener viva la conexión TCP, pero evita leer el cuerpo en PUT,
+// peticiones con Expect: 100-continue o cuerpos grandes/chunked; leer r.Body en esos casos
+// hace que net/http emita "100 Continue" prematuro antes del 401 y rompa clientes como
+// Synology File Station (libcurl), que abortan sin reintentar con Authorization.
+func drainSmallAuthBody(r *http.Request) {
+	if r == nil || r.Body == nil {
+		return
+	}
+	if r.Method == http.MethodPut {
+		return
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Expect")), "100-continue") {
+		return
+	}
+	if r.ContentLength <= 0 || r.ContentLength > 64*1024 {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024))
 }
