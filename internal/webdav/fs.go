@@ -169,14 +169,41 @@ func (u *uploadGuard) incomplete(size int64) (bool, string) {
 	return false, ""
 }
 
-// GetMaxUploadMB devuelve el límite máximo de subida en MB (por defecto 4096 MB).
+// O2UploadLimitMB es el tamaño máximo por archivo que acepta O2 Cloud desde el
+// 01/12/2026: rechaza las subidas de más de 100 MiB (104857600 bytes) con MED-1048
+// o MED-1000, aunque /system/information siga anunciando 4096 MB.
+const O2UploadLimitMB = 100
+
+// defaultMaxUploadMB es el límite cuando no se define MAX_UPLOAD_MB (ver
+// SetDefaultMaxUploadMB). 4096 MB, el máximo que anuncia la cuenta.
+var defaultMaxUploadMB atomic.Int64
+
+func init() { defaultMaxUploadMB.Store(4096) }
+
+// SetDefaultMaxUploadMB fija el límite por defecto según el proveedor (100 con O2).
+// MAX_UPLOAD_MB, si está definida, manda siempre.
+func SetDefaultMaxUploadMB(mb int64) {
+	if mb > 0 {
+		defaultMaxUploadMB.Store(mb)
+	}
+}
+
+// GetMaxUploadMB devuelve el límite máximo de subida en MiB: MAX_UPLOAD_MB si está
+// definida; si no, el del proveedor (100 con O2, 4096 con Movistar).
 func GetMaxUploadMB() int64 {
 	if env := strings.TrimSpace(os.Getenv("MAX_UPLOAD_MB")); env != "" {
 		if val, err := strconv.ParseInt(env, 10, 64); err == nil && val > 0 {
 			return val
 		}
 	}
-	return 4096
+	return defaultMaxUploadMB.Load()
+}
+
+// uploadTooLargeMsg explica al cliente por qué se rechaza la subida y qué hacer.
+func uploadTooLargeMsg() string {
+	return fmt.Sprintf("El archivo supera el límite de %d MB por archivo (MAX_UPLOAD_MB). "+
+		"O2 Cloud no admite archivos de más de %d MB: reduce el tamaño de volumen (p. ej. 50 MB en Duplicati) "+
+		"o trocea los archivos (rclone chunker, chunk_size 95M). Reintentarlo no lo arreglará.\n", GetMaxUploadMB(), O2UploadLimitMB)
 }
 
 // GetMaxUploadBytes devuelve el límite máximo de subida en bytes.
@@ -3117,7 +3144,7 @@ func (w *WebDAVFileWriter) Write(p []byte) (n int, err error) {
 		w.abortStream(ErrUploadTooLarge)
 		w.cleanupTemp()
 		w.releaseBufferSem()
-		logger.Log("[WebDAV] ❌ Subida abortada por superar límite de %d MB: '%s'", GetMaxUploadMB(), w.name)
+		logger.Log("[WebDAV] ❌ Subida abortada: supera el límite de %d MB por archivo (MAX_UPLOAD_MB): '%s'. Usa volúmenes o trozos más pequeños.", GetMaxUploadMB(), w.name)
 		return 0, ErrUploadTooLarge
 	}
 

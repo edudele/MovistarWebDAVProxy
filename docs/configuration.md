@@ -62,7 +62,7 @@ Esta guía reúne toda la referencia técnica del proxy: variables de entorno co
 
 | Variable | Por defecto | Descripción |
 | :--- | :--- | :--- |
-| `MAX_UPLOAD_MB` | `4096` | Tamaño máximo permitido por archivo en subidas `PUT` (en MB). |
+| `MAX_UPLOAD_MB` | `4096` (`100` con O2) | Tamaño máximo por archivo en subidas `PUT`, en MiB. Lo que lo supera se rechaza con `413` y un mensaje que explica qué hacer, al momento si el cliente envía `Content-Length`. **O2 rechaza los archivos de más de 100 MiB desde el 01/12/2026** (`MED-1048`/`MED-1000`), aunque la cuenta anuncie 4096: con O2 el límite por defecto es 100. Usa volúmenes de 50–95 MB en Duplicati o `chunk_size 95M` en rclone chunker. Si O2 lo vuelve a subir, pon aquí el valor nuevo. |
 | `WEBDAV_BUFFER_MB` | `32` | Tamaño máximo del búfer en RAM (MB) antes de hacer spool a disco (óptimo para Duplicati y Restic). |
 | `WEBDAV_MAX_DOWNLOADS` | `1` en el perfil `desktop`; `4` en el resto | Descargas simultáneas hacia la nube. Como el cliente oficial, que transfiere de una en una y no baja mientras sube. |
 | `WEBDAV_MAX_UPLOADS` | `1` en el perfil `desktop`; `2` en el resto | Subidas simultáneas hacia la nube. Como el cliente oficial: en la medición del 19/11/2026 subió 3 archivos de 1 GB por una sola conexión con `upload.*`, uno tras otro (~30 MB/s). |

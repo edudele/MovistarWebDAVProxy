@@ -194,6 +194,12 @@ func main() {
 
 	maxDown, maxUp := config.TransferLimits(client.WebMode())
 	webdav.SetTransferLimits(maxDown, maxUp)
+	// O2 rechaza los archivos de más de 100 MiB desde el 01/12/2026: con O2 se
+	// rechazan al momento en vez de recibirlos enteros y reintentarlos sin éxito.
+	if strings.EqualFold(cfg.Provider, "o2") {
+		webdav.SetDefaultMaxUploadMB(webdav.O2UploadLimitMB)
+	}
+	logger.Log("[WebDAV] 📏 Tamaño máximo por archivo: %d MB (MAX_UPLOAD_MB)", webdav.GetMaxUploadMB())
 	webui.LoadUploadBandwidth()
 	if client.WebMode() && strings.TrimSpace(os.Getenv("SAPI_MAX_CONCURRENT")) == "" {
 		// En modo web las llamadas a la API ya las limita el navegador; aquí solo hay

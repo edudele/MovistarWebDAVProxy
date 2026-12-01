@@ -556,8 +556,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		maxBytes := GetMaxUploadBytes()
 		if maxBytes > 0 && r.ContentLength > maxBytes {
-			logger.Log("[WebDAV] ❌ Subida rechazada por superar límite (%d bytes > %d bytes): '%s'", r.ContentLength, maxBytes, urlPath)
-			http.Error(lw, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			logger.Log("[WebDAV] ❌ Subida rechazada al momento: %.2f MB supera el límite de %d MB por archivo (MAX_UPLOAD_MB): '%s'. Usa volúmenes o trozos más pequeños.", float64(r.ContentLength)/(1024*1024), GetMaxUploadMB(), urlPath)
+			http.Error(lw, uploadTooLargeMsg(), http.StatusRequestEntityTooLarge)
 			return
 		}
 
@@ -813,7 +813,12 @@ type putStatusInterceptor struct {
 func (p *putStatusInterceptor) WriteHeader(statusCode int) {
 	unsupportedMsg := ""
 	if ((p.exceededFlag != nil && p.exceededFlag.Load()) || (p.guard != nil && p.guard.tooLarge.Load())) && statusCode >= 400 {
+		h := p.ResponseWriter.Header()
+		h.Del("Content-Length")
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("X-Content-Type-Options", "nosniff")
 		statusCode = http.StatusRequestEntityTooLarge
+		unsupportedMsg = uploadTooLargeMsg()
 	} else if p.guard != nil && p.guard.unsupported.Load() && statusCode >= 400 {
 		// MED-1050: definitivo. Sin Retry-After; 415 no lo reintentan los clientes.
 		h := p.ResponseWriter.Header()

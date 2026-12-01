@@ -38,6 +38,7 @@ services:
       # - WEBDAV_MAX_DOWNLOADS=4          # Descargas simultáneas (4 en modo web)
       # - WEBDAV_MAX_UPLOADS=2            # Subidas simultáneas (2, como la web)
       # - WEB_SESSION_RENEW_BEFORE=1h     # Renueva la sesión de 24 h este margen antes (requiere "No cerrar sesión")
+      # - MAX_UPLOAD_MB=100              # Máximo por archivo en MiB (100 por defecto con O2, 4096 con Movistar)
       # - WEB_TRASH_EMPTY_EVERY=6h        # Vacía la papelera cada X (desactivado)
     ports:
       - "${BIND_IP:-0.0.0.0}:${WEB_PORT:-5000}:5000"
