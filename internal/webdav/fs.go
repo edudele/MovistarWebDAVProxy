@@ -2059,6 +2059,9 @@ func (mfs *MovistarFS) RemoveAll(ctx context.Context, name string) (err error) {
 			var delErr error
 			for attempt := 0; attempt < 3; attempt++ {
 				delErr = mfs.client.DeleteFolder(folderInfo.ID, false)
+				if errors.Is(delErr, sapi.ErrFolderUpdatesLimit) {
+					delErr = mfs.deleteFolderInParts(folderInfo.ID, folderInfo.Name)
+				}
 				if delErr == nil || !errors.Is(delErr, sapi.ErrSessionRefreshTransient) {
 					break
 				}
@@ -4528,4 +4531,46 @@ func (mfs *MovistarFS) PrefillTinyContent(ctx context.Context) {
 	if total > 0 {
 		logger.Log("[WebDAV] 📦 Guardado el contenido de %d archivos diminutos (listados en frío sin descargarlos)", total)
 	}
+}
+
+// deleteFolderInParts borra una carpeta que la nube no deja borrar de una vez
+// porque tiene más elementos de los permitidos por operación (FOL-1036,
+// folders.softdelete-updates-limit, 1000 en Movistar/O2): primero sus subcarpetas
+// (por partes si también lo necesitan), luego sus archivos uno a uno y al final la
+// carpeta, ya vacía. Todo va a la papelera, como un borrado normal. Si algo falla
+// a mitad, lo borrado queda borrado y repetir el DELETE continúa donde se quedó.
+func (mfs *MovistarFS) deleteFolderInParts(folderID int64, name string) error {
+	logger.Log("[WebDAV] 🧩 La carpeta '%s' (ID: %d) supera el límite de elementos por operación (FOL-1036): se borra por partes.", name, folderID)
+	subs, err := mfs.client.ListAllSubfolders(folderID)
+	if err != nil {
+		return fmt.Errorf("listar subcarpetas de '%s': %w", name, err)
+	}
+	for _, sf := range subs {
+		err := mfs.client.DeleteFolder(sf.ID, false)
+		if errors.Is(err, sapi.ErrFolderUpdatesLimit) {
+			err = mfs.deleteFolderInParts(sf.ID, sf.Name)
+		}
+		if err != nil {
+			return fmt.Errorf("borrar la subcarpeta '%s': %w", sf.Name, err)
+		}
+	}
+	media, err := mfs.client.ListAllMediaInFolder(folderID)
+	if err != nil {
+		return fmt.Errorf("listar archivos de '%s': %w", name, err)
+	}
+	done := 0
+	for _, m := range media {
+		if m.ID == "" || strings.HasPrefix(m.ID, "virtual:") {
+			continue
+		}
+		if err := mfs.client.DeleteFile(m.ID, m.Name); err != nil {
+			return fmt.Errorf("borrar '%s' (%d de %d borrados): %w", m.Name, done, len(media), err)
+		}
+		done++
+		if done%100 == 0 {
+			logger.Log("[WebDAV] 🧩 '%s': %d de %d archivos borrados...", name, done, len(media))
+		}
+	}
+	logger.Log("[WebDAV] 🧩 '%s': %d archivos y %d subcarpetas borrados; se borra la carpeta.", name, done, len(subs))
+	return mfs.client.DeleteFolder(folderID, false)
 }

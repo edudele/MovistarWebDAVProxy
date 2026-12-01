@@ -16,6 +16,7 @@ Todos los cambios notables en **Movistar / O2 Cloud WebDAV Proxy** se documentan
   - User-Agent normal en vez de `HeadlessChrome`.
 
 ### 🚀 Subidas y red (comunes a los dos modos)
+- **Borrar carpetas con más de 1.000 elementos:** si la nube responde `FOL-1036` (límite `folders.softdelete-updates-limit`), el proxy borra primero las subcarpetas y los archivos por partes y después la carpeta. Si se corta a mitad, repetir el borrado continúa donde se quedó.
 - **Cola común de subidas para todas las vías:**
   - prioridad para las normales sobre las masivas (`X-Upload-Priority: bulk`);
   - RAM ajustada a la memoria libre (`WEBDAV_QUEUE_RAM_MB`) y disco opcional (`WEBDAV_QUEUE_DISK_MB`);
