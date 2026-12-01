@@ -1,11 +1,12 @@
-// Package webclient accede a Movistar Cloud igual que la web oficial: un Chromium
-// con la sesión del usuario ejecuta las llamadas a SAPI dentro de micloud.movistar.es.
+// Package webclient accede a Movistar Cloud (u O2 Cloud) igual que la web oficial:
+// un Chromium con la sesión del usuario ejecuta las llamadas a SAPI dentro de la web.
 package webclient
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -144,7 +145,7 @@ func (v *LoginView) serveStatus(w http.ResponseWriter, r *http.Request) {
 func (v *LoginView) serveIndex(w http.ResponseWriter, r *http.Request) {
 	v.openLoginPage()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(loginHTML))
+	_, _ = w.Write([]byte(strings.Replace(loginHTML, "{{PORTAL}}", portalName, 1)))
 }
 
 // openLoginPage lleva la pestaña a la página de inicio de sesión si no hay sesión
@@ -164,11 +165,30 @@ func (v *LoginView) openLoginPage() {
 	ctx, cancel := context.WithTimeout(tab, 20*time.Second)
 	defer cancel()
 	href, err := chromedp.Run(ctx, chromedp.Evaluate[string]("location.href"))
-	if err != nil || strings.Contains(href, "/login") || strings.Contains(href, "t3.movistar.es") || strings.Contains(href, "telefonica.es") {
+	if err != nil || onLoginPage(href) {
 		return
 	}
 	_, _ = chromedp.Call(ctx, storage.ClearDataForOrigin, storage.ClearDataForOriginParams{Origin: PortalURL, StorageTypes: "all"})
 	_ = chromedp.Do(ctx, chromedp.Navigate(PortalURL+"/login"))
+}
+
+// onLoginPage indica si la pestaña ya está en el inicio de sesión: la página /login
+// o el acceso de Telefónica (Movistar). Con O2 se trata como inicio de sesión
+// cualquier página http(s) fuera de la web del portal, porque no se conoce de
+// antemano a qué dominio de acceso redirige y no hay que sacar de él al usuario.
+func onLoginPage(href string) bool {
+	if strings.Contains(href, "/login") || strings.Contains(href, "t3.movistar.es") || strings.Contains(href, "telefonica.es") {
+		return true
+	}
+	if PortalURL != o2Portal {
+		return false
+	}
+	u, err := url.Parse(href)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	portal, _ := url.Parse(PortalURL)
+	return u.Host != portal.Host
 }
 
 const loginHTML = `<!doctype html>
@@ -187,7 +207,7 @@ button{padding:8px 12px;border:1px solid var(--line);border-radius:6px;backgroun
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 #st{font-weight:600}#st.ok{color:var(--ok)}
 </style></head><body><main>
-<h1>Inicio de sesión en Movistar Cloud</h1>
+<h1>Inicio de sesión en {{PORTAL}}</h1>
 <p>Haz clic en la imagen para enfocar un campo, escribe abajo y pulsa Enviar. Estado: <span id="st">esperando…</span></p>
 <img id="screen" alt="Pantalla del navegador del servidor">
 <div class="bar">

@@ -24,6 +24,7 @@ services:
       - no-new-privileges:true
     environment:
       - TZ=${TZ:-Europe/Madrid}
+      - WEB_PROVIDER=${WEB_PROVIDER:-}   # movistar | o2 (O2, experimental; vacío = el de la cuenta, Movistar por defecto)
       - WEBDAV_USER=${WEBDAV_USER:-}
       - WEBDAV_PASSWORD=${WEBDAV_PASSWORD:-}
       - WEBUI_USER=${WEBUI_USER:-}

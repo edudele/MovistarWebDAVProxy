@@ -73,6 +73,13 @@ func main() {
 
 	if config.WebSessionEnabled() {
 		// El modo de autenticación se anuncia al iniciar la sesión web.
+		// En modo web no hay vinculación OAuth que indique el proveedor:
+		// WEB_PROVIDER=o2 usa la web de O2 Cloud (por defecto, Movistar Cloud).
+		if p := webProvider(os.Getenv("WEB_PROVIDER")); p != "" {
+			cfg.Provider = p
+		}
+		webclient.SetProvider(cfg.Provider)
+		logger.Log("[WebSession] 🌐 Proveedor: %s (%s)", webclient.PortalName(), webclient.PortalURL)
 	} else if cfg.DeviceID != "" {
 		logger.Log("[WebDAV] 💻 Modo Autenticación: CLIENTE OFICIAL WINDOWS (%s)", logger.Mask(cfg.DeviceID))
 	} else if cfg.RefreshToken != "" {
@@ -152,7 +159,7 @@ func main() {
 		logger.Log("[WebDAV] 🌐 Modo Autenticación: SESIÓN WEB (navegador)")
 		checkCtx, checkCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		if !webSess.CheckLogin(checkCtx) {
-			logger.Log("[!] ⚠️ Sesión web no iniciada. Abre el panel en /web-login/ para iniciar sesión en Movistar Cloud.")
+			logger.Log("[!] ⚠️ Sesión web no iniciada. Abre el panel en /web-login/ para iniciar sesión en %s.", webclient.PortalName())
 			startupWarnings = append(startupWarnings, "Sesión web pendiente de iniciar en /web-login/")
 			_ = notifier.Alert(
 				"",
@@ -472,7 +479,7 @@ func runKeepAlive(ctx context.Context, client *sapi.Client, isRunning func() boo
 			if client.WebMode() {
 				// En modo web la comprobación también mantiene viva la sesión de la web.
 				if client.RefreshSession() {
-					logger.Log("[KeepAlive] 💓 Sesión web verificada en Movistar Cloud.")
+					logger.Log("[KeepAlive] 💓 Sesión web verificada en %s.", webclient.PortalName())
 				}
 				timer.Reset(5 * time.Minute)
 				continue
@@ -586,4 +593,14 @@ func maskDBPath(p string) string {
 		return filepath.Join(dir, fmt.Sprintf("metadata_%s.db", logger.Mask(phone)))
 	}
 	return p
+}
+
+// webProvider normaliza WEB_PROVIDER: "o2" o "movistar"; cualquier otro valor
+// (también vacío) devuelve "" y se mantiene el proveedor guardado en la cuenta.
+func webProvider(v string) string {
+	switch p := strings.ToLower(strings.TrimSpace(v)); p {
+	case "o2", "movistar":
+		return p
+	}
+	return ""
 }

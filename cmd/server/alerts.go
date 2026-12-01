@@ -48,9 +48,9 @@ func watchHealth(ctx context.Context, sess *webclient.Session) {
 	var checks []*healthCheck
 	if sess != nil {
 		checks = append(checks, &healthCheck{
-			key: "web_session_lost", title: "Sesión de Movistar Cloud perdida",
+			key: "web_session_lost", title: "Sesión de " + webclient.PortalName() + " perdida",
 			desc:    "El proxy no puede leer ni subir a la nube. Si no se recupera sola en unos minutos, vuelve a entrar desde el panel en /web-relogin/ (no cierra la sesión actual).",
-			okTitle: "Sesión de Movistar Cloud recuperada", okDesc: "El proxy vuelve a leer y subir con normalidad.",
+			okTitle: "Sesión de " + webclient.PortalName() + " recuperada", okDesc: "El proxy vuelve a leer y subir con normalidad.",
 			ok: sess.LoggedIn,
 		})
 	}

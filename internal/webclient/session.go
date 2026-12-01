@@ -19,17 +19,45 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 
+	"movistar-webdav-proxy/internal/auth"
 	"movistar-webdav-proxy/internal/logger"
 )
 
-// PortalURL es el origen de la web de Movistar Cloud; las llamadas a SAPI se
-// ejecutan desde una pestaña abierta en él, igual que las hace la propia web.
-const PortalURL = "https://micloud.movistar.es"
+const (
+	movistarPortal = "https://micloud.movistar.es"
+	o2Portal       = "https://cloud.o2online.es"
+)
+
+// PortalURL es el origen de la web de Movistar Cloud (o de O2 Cloud, ver
+// SetProvider); las llamadas a SAPI se ejecutan desde una pestaña abierta en él,
+// igual que las hace la propia web. Se fija una sola vez al arrancar, antes de
+// crear la sesión.
+var PortalURL = movistarPortal
+
+// uploadURL es el origen de las subidas directas del proveedor elegido.
+var uploadURL = auth.GetUploadBaseURL("movistar")
+
+// portalName es el nombre del servicio para los mensajes.
+var portalName = "Movistar Cloud"
+
+// SetProvider elige la web a la que se conecta el modo web: "movistar" (por
+// defecto) u "o2". Debe llamarse antes de NewSession. Con "movistar" o un valor
+// vacío o desconocido no cambia nada respecto a Movistar Cloud.
+func SetProvider(provider string) {
+	if strings.EqualFold(strings.TrimSpace(provider), "o2") {
+		PortalURL, uploadURL, portalName = o2Portal, auth.GetUploadBaseURL("o2"), "O2 Cloud"
+		return
+	}
+	PortalURL, uploadURL, portalName = movistarPortal, auth.GetUploadBaseURL("movistar"), "Movistar Cloud"
+}
+
+// PortalName devuelve el nombre del servicio elegido ("Movistar Cloud" u "O2 Cloud").
+func PortalName() string { return portalName }
 
 // sapiJS replica cómo la web llama a SAPI: cookies de sesión, validationkey en
 // la URL y cabecera X-deviceid "web-<huella>". El cuerpo viaja como texto.
 const sapiJS = `window.__sapi = async (method, path, body, ctype, deviceId) => {
-  const m = document.cookie.match(/validationKey=([^;]+)/);
+  const m = document.cookie.match(/validationKey=([^;]+)/i);
   const vk = m ? decodeURIComponent(m[1]) : '';
   const sep = path.includes('?') ? '&' : '?';
   const opts = {method, credentials: 'include', headers: {'Accept': 'application/json', 'X-deviceid': 'web-' + deviceId}, signal: AbortSignal.timeout(85000)};
@@ -42,7 +70,7 @@ const sapiJS = `window.__sapi = async (method, path, body, ctype, deviceId) => {
 const sapiCallTimeout = 90 * time.Second
 
 // ErrNotLoggedIn indica que la sesión de la web no está iniciada o ha caducado.
-var ErrNotLoggedIn = errors.New("sesión web de Movistar Cloud no iniciada o caducada")
+var ErrNotLoggedIn = errors.New("sesión web no iniciada o caducada")
 
 // Options configura el Chromium de la sesión.
 type Options struct {
@@ -299,7 +327,7 @@ func (s *Session) Credentials(uploadURL string) (cookieHeader, validationKey str
 			continue
 		}
 		parts = append(parts, c.Name+"="+c.Value)
-		if c.Name == "validationKey" {
+		if strings.EqualFold(c.Name, "validationKey") {
 			validationKey, _ = url.QueryUnescape(c.Value)
 		}
 	}
@@ -328,7 +356,7 @@ func (s *Session) setLoggedIn(v bool) {
 	}
 	if s.loggedIn != v {
 		if v {
-			logger.Log("[WebSession] ✔ Sesión web de Movistar Cloud activa.")
+			logger.Log("[WebSession] ✔ Sesión web de %s activa.", portalName)
 		} else {
 			logger.Log("[WebSession] ⚠️ Sesión web caducada o no iniciada. Inicia sesión desde el panel.")
 		}

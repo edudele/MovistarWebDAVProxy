@@ -104,10 +104,10 @@ func (s *Session) watchRelogin(tab context.Context) {
 	s.re.mu.Unlock()
 }
 
-// adoptRelogin copia las cookies de Movistar de la pestaña aislada a la principal y
+// adoptRelogin copia las cookies de la web de la pestaña aislada a la principal y
 // recarga la web con ellas. Mientras dura no sale ninguna otra llamada.
 func (s *Session) adoptRelogin(from context.Context) error {
-	res, err := chromedp.Call(from, network.GetCookies, network.GetCookiesParams{URLs: []string{PortalURL + "/", "https://upload.micloud.movistar.es/"}})
+	res, err := chromedp.Call(from, network.GetCookies, network.GetCookiesParams{URLs: []string{PortalURL + "/", uploadURL + "/"}})
 	if err != nil {
 		return err
 	}
