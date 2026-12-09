@@ -2725,8 +2725,20 @@ func (c *Client) DownloadFileStream(item MediaItem) (io.ReadCloser, error) {
 }
 
 func (c *Client) DownloadFileStreamRange(item MediaItem, offset int64) (io.ReadCloser, error) {
+	return c.downloadFileStream(item, offset, false)
+}
+
+// DownloadFileStreamRangeClosed es como DownloadFileStreamRange pero pide el rango
+// con final explícito (bytes=offset-(Size-1)) en vez de abierto (bytes=offset-).
+// Se usa como alternativa cuando la nube corta antes de tiempo una respuesta con
+// rango abierto (issue #84 del original: archivos de más de 2 GiB).
+func (c *Client) DownloadFileStreamRangeClosed(item MediaItem, offset int64) (io.ReadCloser, error) {
+	return c.downloadFileStream(item, offset, true)
+}
+
+func (c *Client) downloadFileStream(item MediaItem, offset int64, closed bool) (io.ReadCloser, error) {
 	if item.ID == "" || strings.HasPrefix(item.ID, "virtual:") {
-		return c.downloadRange(item, offset)
+		return c.downloadRange(item, offset, closed)
 	}
 	// Las URL de descarga van firmadas y caducan, y las del listado (guardadas en la
 	// base local) pueden tener horas. Como la web (getDownloadItemURL → getMediaById),
@@ -2741,7 +2753,7 @@ func (c *Client) DownloadFileStreamRange(item MediaItem, offset int64) (io.ReadC
 			item.URL = fresh.URL
 		}
 	}
-	rc, err := c.downloadRange(item, offset)
+	rc, err := c.downloadRange(item, offset, closed)
 	if err == nil {
 		return rc, nil
 	}
@@ -2753,7 +2765,7 @@ func (c *Client) DownloadFileStreamRange(item MediaItem, offset int64) (io.ReadC
 		if listed != "" && listed != item.URL {
 			logger.Log("[SAPI] 🔄 Descarga de '%s' (byte %d) fallida con la URL pedida (%v); se prueba la del listado.", item.Name, offset, err)
 			item.URL = listed
-			if rc, lerr := c.downloadRange(item, offset); lerr == nil {
+			if rc, lerr := c.downloadRange(item, offset, closed); lerr == nil {
 				return rc, nil
 			}
 		}
@@ -2763,7 +2775,7 @@ func (c *Client) DownloadFileStreamRange(item MediaItem, offset int64) (io.ReadC
 	logger.Log("[SAPI] 🔄 Descarga de '%s' (byte %d) fallida (%v); reintentando con URL de descarga renovada.", item.Name, offset, err)
 	c.storeFreshURL(item.ID, fresh.URL)
 	item.URL = fresh.URL
-	return c.downloadRange(item, offset)
+	return c.downloadRange(item, offset, closed)
 }
 
 // freshURL es una URL de descarga y cuándo se pidió.
@@ -2803,7 +2815,7 @@ func (c *Client) FreshDownloadURL(id string) (string, bool) {
 	return f.url, true
 }
 
-func (c *Client) downloadRange(item MediaItem, offset int64) (io.ReadCloser, error) {
+func (c *Client) downloadRange(item MediaItem, offset int64, closed bool) (io.ReadCloser, error) {
 	dlURL := item.URL
 	if dlURL == "" && item.ID != "" {
 		dlURL = fmt.Sprintf("%s/media/content?id=%s", c.baseURL, item.ID)
@@ -2825,7 +2837,11 @@ func (c *Client) downloadRange(item MediaItem, offset int64) (io.ReadCloser, err
 	}
 
 	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		if closed && item.Size > offset {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, item.Size-1))
+		} else {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
 	}
 
 	resp, err := c.DoRequest(req)
@@ -2846,6 +2862,10 @@ func (c *Client) downloadRange(item MediaItem, offset int64) (io.ReadCloser, err
 	if resp.ContentLength == 0 && item.Size > offset {
 		resp.Body.Close()
 		return nil, fmt.Errorf("download devolvió un cuerpo vacío (HTTP %d)", resp.StatusCode)
+	}
+	if err := checkPartialContent(resp, item, offset); err != nil {
+		resp.Body.Close()
+		return nil, err
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -3099,4 +3119,65 @@ func (s *stallReader) stop() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stalled
+}
+
+// parseContentRange interpreta "bytes inicio-fin/total" (total puede ser "*").
+func parseContentRange(v string) (start, end, total int64, ok bool) {
+	v = strings.TrimSpace(v)
+	if !strings.HasPrefix(v, "bytes ") {
+		return 0, 0, 0, false
+	}
+	v = strings.TrimSpace(strings.TrimPrefix(v, "bytes "))
+	slash := strings.IndexByte(v, '/')
+	if slash < 0 {
+		return 0, 0, 0, false
+	}
+	rng, tot := v[:slash], v[slash+1:]
+	dash := strings.IndexByte(rng, '-')
+	if dash <= 0 {
+		return 0, 0, 0, false
+	}
+	var err error
+	if start, err = strconv.ParseInt(rng[:dash], 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if end, err = strconv.ParseInt(rng[dash+1:], 10, 64); err != nil || end < start {
+		return 0, 0, 0, false
+	}
+	total = -1
+	if tot != "*" {
+		if total, err = strconv.ParseInt(tot, 10, 64); err != nil {
+			return 0, 0, 0, false
+		}
+	}
+	return start, end, total, true
+}
+
+// checkPartialContent comprueba que una respuesta 206 corresponde al rango pedido.
+// Un inicio distinto del pedido entregaría datos del sitio equivocado, así que es
+// un error. Si lo que anuncia la respuesta es menos de lo que queda del archivo, se
+// deja constancia en el log con las cabeceras recibidas (issue #84 del original: con
+// archivos de más de 2 GiB O2 entrega trozos de 2 bytes); quien lee lo retoma.
+func checkPartialContent(resp *http.Response, item MediaItem, offset int64) error {
+	if resp.StatusCode != http.StatusPartialContent {
+		return nil
+	}
+	cr := resp.Header.Get("Content-Range")
+	start, end, total, ok := parseContentRange(cr)
+	if !ok {
+		return nil
+	}
+	if start != offset {
+		return fmt.Errorf("download devolvió otro rango (Content-Range %q a bytes=%d-)", cr, offset)
+	}
+	if item.Size <= offset {
+		return nil
+	}
+	want := item.Size - offset
+	got := end - start + 1
+	if got < want || (total >= 0 && total != item.Size) || (resp.ContentLength >= 0 && resp.ContentLength < want) {
+		logger.Log("[SAPI] ⚠️ Rango incompleto de '%s': se pidió desde el byte %d (%d bytes hasta el final, tamaño %d) y la nube responde Content-Range %q, Content-Length %d.",
+			item.Name, offset, want, item.Size, cr, resp.ContentLength)
+	}
+	return nil
 }

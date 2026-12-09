@@ -3613,7 +3613,28 @@ type WebDAVFileReader struct {
 	cacheBuf   *bytes.Buffer
 	streamMu   sync.Mutex
 	resolveURL func() string // si no es nil, obtiene la URL de descarga antes de la primera lectura
+
+	// Reanudación cuando la nube corta la respuesta antes del final del archivo.
+	streamStart int64 // posición en la que se abrió el flujo actual
+	resumes     int   // reanudaciones hechas con este lector
+	shortCuts   int   // cortes seguidos que entregaron menos de resumeShortCut
+	closedRange bool  // pedir el rango con final explícito (bytes=X-(Size-1))
+	cutErr      error // si no es nil, la nube sigue cortando: se devuelve en cada lectura
 }
+
+// Si la nube cierra la respuesta antes del final del archivo, el lector la retoma
+// en la posición alcanzada en vez de devolver un EOF prematuro: así el cliente no
+// recibe una 206 incompleta y no repite miles de GET de pocos bytes, que acaban en
+// un 403 del WAF (issue #84 del original: archivos de más de 2 GiB en O2).
+const (
+	resumeMaxPerReader = 10      // reanudaciones como mucho por lector
+	resumeShortCut     = 1 << 20 // un corte con menos de 1 MiB entregado cuenta como «corto»
+	resumeMaxShortCuts = 2       // cortes cortos seguidos tolerados (el 2.º ya con rango cerrado)
+)
+
+// errDownloadCutShort se devuelve cuando la nube sigue cortando la descarga antes
+// del final y no merece la pena insistir.
+var errDownloadCutShort = errors.New("la nube corta la descarga antes del final del archivo")
 
 func NewWebDAVFileReader(mfs *MovistarFS, path string, item sapi.MediaItem) *WebDAVFileReader {
 	return &WebDAVFileReader{mfs: mfs, path: path, item: item}
@@ -3625,6 +3646,11 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 	}
 
 	r.streamMu.Lock()
+	if r.cutErr != nil {
+		cerr := r.cutErr
+		r.streamMu.Unlock()
+		return 0, cerr
+	}
 	st := r.stream
 	pos := r.pos
 	r.streamMu.Unlock()
@@ -3645,9 +3671,17 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 		} else {
 			logger.Log("[WebDAV] ⬇ Descargando: '%s' (%.2f MB) desde Movistar Cloud...", logName(r.path), sizeMB)
 		}
+		r.streamMu.Lock()
+		closed := r.closedRange
+		r.streamMu.Unlock()
 		downloadSem <- struct{}{}
 		globalTransferSem <- struct{}{}
-		rawStream, err := r.mfs.client.DownloadFileStreamRange(r.item, pos)
+		var rawStream io.ReadCloser
+		if closed {
+			rawStream, err = r.mfs.client.DownloadFileStreamRangeClosed(r.item, pos)
+		} else {
+			rawStream, err = r.mfs.client.DownloadFileStreamRange(r.item, pos)
+		}
 		if err != nil {
 			<-globalTransferSem
 			<-downloadSem
@@ -3661,6 +3695,7 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 			st = r.stream
 		} else {
 			r.stream = semStream
+			r.streamStart = pos
 			st = semStream
 			if pos == 0 && r.item.Size > 0 && r.item.Size <= 256*1024 {
 				r.cacheBuf = bytes.NewBuffer(make([]byte, 0, r.item.Size))
@@ -3704,7 +3739,58 @@ func (r *WebDAVFileReader) Read(p []byte) (n int, err error) {
 		}
 		r.streamMu.Unlock()
 	}
+	if err != nil && (err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF)) {
+		if again, rerr := r.cutShort(st); again {
+			if n > 0 {
+				return n, nil // la siguiente lectura reabre el flujo
+			}
+			return r.Read(p)
+		} else if rerr != nil {
+			if n > 0 {
+				return n, nil // lo leído se entrega; la siguiente lectura devuelve el error
+			}
+			return 0, rerr
+		}
+	}
 	return n, err
+}
+
+// cutShort decide qué hacer cuando el flujo st termina. Si el archivo no ha
+// llegado al final, cierra el flujo para que la siguiente lectura lo reabra en la
+// posición alcanzada (again=true), o devuelve un error si la nube sigue cortando.
+// Si el archivo está completo, no hace nada (again=false, err=nil).
+func (r *WebDAVFileReader) cutShort(st io.ReadCloser) (again bool, err error) {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	if r.item.Size <= 0 || r.pos >= r.item.Size {
+		return false, nil
+	}
+	if r.stream != st {
+		// Un Seek o Close ya cambió el flujo: la próxima lectura parte de r.pos.
+		return true, nil
+	}
+	_ = r.stream.Close()
+	r.stream = nil
+
+	delivered := r.pos - r.streamStart
+	if delivered < resumeShortCut {
+		r.shortCuts++
+	} else {
+		r.shortCuts = 0
+	}
+	r.resumes++
+	if r.shortCuts > resumeMaxShortCuts || r.resumes > resumeMaxPerReader {
+		logger.Log("[WebDAV] ❌ La nube corta la descarga de '%s' en el byte %d de %d (%d reanudaciones, la última con %d bytes); se abandona.",
+			logName(r.path), r.pos, r.item.Size, r.resumes-1, delivered)
+		r.cutErr = fmt.Errorf("%w: '%s' en el byte %d de %d", errDownloadCutShort, logName(r.path), r.pos, r.item.Size)
+		return false, r.cutErr
+	}
+	if delivered < resumeShortCut && !r.closedRange {
+		r.closedRange = true // probar con final explícito por si el rango abierto es lo que falla
+	}
+	logger.Log("[WebDAV] 🔁 La nube cortó la descarga de '%s' en el byte %d de %d (entregó %d bytes); se retoma%s.",
+		logName(r.path), r.pos, r.item.Size, delivered, map[bool]string{true: " con rango cerrado", false: ""}[r.closedRange])
+	return true, nil
 }
 
 func (r *WebDAVFileReader) Write(p []byte) (n int, err error) { return 0, fs.ErrPermission }
