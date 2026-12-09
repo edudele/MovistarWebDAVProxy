@@ -218,6 +218,12 @@ func main() {
 		webdavServer.SetRunning(false)
 		logger.Log("[WebDAV] ⏸️ Proxy WebDAV pausado: esperando vinculación de cuenta en el panel web.")
 		startupWarnings = append(startupWarnings, "Proxy WebDAV pausado: esperando vinculación de cuenta en el panel web")
+		if client.WebMode() {
+			// En modo web la sesión se inicia en /web-login/ y nadie más reanuda el
+			// proxy: sin esto, el WebDAV seguía respondiendo 503 «WebDAV Server Paused»
+			// con la sesión ya activa hasta pulsar «Iniciar» en el panel.
+			go resumeWhenWebSessionActive(client, webdavServer, 2*time.Second)
+		}
 	}
 
 	syncInterval := config.GetSyncInterval()
@@ -609,4 +615,19 @@ func webProvider(v string) string {
 		return p
 	}
 	return ""
+}
+
+// resumeWhenWebSessionActive reanuda el WebDAV, pausado al arrancar sin sesión web,
+// en cuanto la sesión queda iniciada. Solo actúa una vez.
+func resumeWhenWebSessionActive(client interface{ HasCredentials() bool }, srv interface {
+	IsRunning() bool
+	SetRunning(bool)
+}, every time.Duration) {
+	for !client.HasCredentials() {
+		time.Sleep(every)
+	}
+	if !srv.IsRunning() {
+		srv.SetRunning(true)
+		logger.Log("[WebDAV] ▶ Sesión web iniciada: proxy WebDAV activo.")
+	}
 }
